@@ -4,7 +4,7 @@ import { ChevronLeft, ChevronRight, BookOpen, Loader2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Sparkles } from "lucide-react";
-import { useStories } from "@/lib/stories";
+import { useFeaturedStories } from "@/lib/stories";
 import ogStoriesDefault from "@/assets/stories/og-stories-default.jpg";
 
 export type HeroSlide = {
@@ -18,7 +18,7 @@ export type HeroSlide = {
 const AUTOPLAY_MS = 6000;
 
 export default function StoriesHeroSlider() {
-  const { stories, loading, retry } = useStories();
+  const { stories, loading, retry } = useFeaturedStories();
   const [index, setIndex] = useState(0);
   const [paused, setPaused] = useState(false);
   const touchStartX = useRef<number | null>(null);
@@ -92,12 +92,12 @@ export default function StoriesHeroSlider() {
     );
   }
 
-  // Settled but empty: the stories fetch failed (useStories resolves a
-  // failure to []) or the published set is empty. Never render the pulsing
-  // "Preparing Feature Slider..." placeholder as final content — it used to
-  // stay forever in exactly this state. Show a compact fallback with a retry
-  // instead. Retry clears the shared stories cache, so the hub grid (same
-  // source) recovers together with the hero.
+  // Settled but empty: the featured fetch failed (useFeaturedStories
+  // resolves a failure to []) AND no bundled record was available to fall
+  // back to. Never render the pulsing "Preparing Feature Slider..."
+  // placeholder as final content — it used to stay forever in exactly this
+  // state. Show a compact fallback with a retry instead. Retry clears the
+  // featured cache, so the next attempt re-fetches from the database.
   if (slides.length === 0) {
     return (
       <div className="relative w-full rounded-2xl border border-emerald-900/10 bg-emerald-950/5 p-8 text-center">

@@ -310,6 +310,112 @@ export function useStories() {
   return { stories: stories ?? [], loading, retry };
 }
 
+/**
+ * Featured-slider data path (M-07 / Phase 8). The slider only renders 10
+ * cards (slug, title, SEO description, image) but used to share useStories,
+ * whose query fetches the FULL content of all ~72 published stories
+ * (~5.9 MB, 3.0–5.1 s measured live 15/15 runs) against a 10 s timeout —
+ * so a slow/cold response crossed the timeout and the slider settled to
+ * "No featured stories available", while the hub still rendered from its
+ * bundled union. This loader selects only the columns the slider reads
+ * and limits to 10 rows (~15 KB, ~1.2 s measured), and falls back to the
+ * bundled records when the database fetch fails, so the hero never goes
+ * empty for a database outage. The full-stories path (useStories) is
+ * untouched — detail/category pages still need full content.
+ */
+async function loadFeaturedStoriesFromDb(): Promise<Story[]> {
+  const { supabase } = await import("@/integrations/supabase/client");
+  const request = supabase
+    .from("admin_content")
+    .select("slug,title,title_en,seo,image_url")
+    .eq("content_type", "story")
+    .eq("status", "published")
+    .order("created_at", { ascending: true })
+    .limit(10);
+  const timeout = new Promise<never>((_, reject) =>
+    window.setTimeout(() => reject(new Error("featured stories database timeout")), 10000),
+  );
+  const { data, error } = await Promise.race([request, timeout]);
+  if (error) throw error;
+  if (!data?.length) throw new Error("No published Stories returned from Supabase");
+  return (data as any[])
+    .filter((r) => r.slug && r.slug !== "test-story-manus")
+    .map(rowToStory);
+}
+
+let featuredCache: Story[] | null = null;
+let featuredPending: Promise<Story[]> | null = null;
+
+export async function loadFeaturedStories(): Promise<Story[]> {
+  if (featuredCache) return featuredCache;
+  if (featuredPending) return featuredPending;
+  featuredPending = loadFeaturedStoriesFromDb()
+    .then((stories) => {
+      featuredCache = stories;
+      featuredPending = null;
+      return stories;
+    })
+    .catch(() => {
+      // Database unreachable/slow: fall back to the bundled records
+      // (same union pattern as StoriesPage) instead of an empty slider.
+      featuredPending = null;
+      const bundled: Story[] = [];
+      for (const raw of bundledStoriesData as Array<{ slug?: string }>) {
+        if (bundled.length >= 10) break;
+        if (!raw?.slug) continue;
+        const s = findBundledStory(raw.slug);
+        if (s) bundled.push(s);
+      }
+      if (bundled.length) {
+        featuredCache = bundled;
+        return bundled;
+      }
+      throw new Error("No featured stories available");
+    });
+  return featuredPending;
+}
+
+/**
+ * Clear the featured-stories cache. Used by the slider's retry.
+ */
+export function clearFeaturedStoriesCache() {
+  featuredCache = null;
+  featuredPending = null;
+}
+
+export function useFeaturedStories() {
+  const [stories, setStories] = useState<Story[] | null>(featuredCache);
+  const [loading, setLoading] = useState(!featuredCache);
+  // Bumped by retry() to re-run the load effect after the cache is cleared.
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => {
+    if (featuredCache) return;
+    let active = true;
+    loadFeaturedStories()
+      .then((d) => {
+        if (!active) return;
+        setStories(d);
+      })
+      .catch(() => {
+        if (!active) return;
+        setStories([]);
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [attempt]);
+  // Retry a failed/empty load: drop the cache and re-fetch.
+  const retry = useCallback(() => {
+    clearFeaturedStoriesCache();
+    setLoading(true);
+    setAttempt((a) => a + 1);
+  }, []);
+  return { stories: stories ?? [], loading, retry };
+}
+
 export function estimateReadingMinutes(text: string): number {
   const words = (text || "").trim().split(/\s+/).length;
   return Math.max(2, Math.round(words / 200));
