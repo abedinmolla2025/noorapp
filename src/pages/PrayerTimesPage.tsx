@@ -3,6 +3,7 @@ import { ArrowLeft, MapPin, Bell, Clock, Sun, Moon, Sunrise, Sunset, Volume2 } f
 import { useNavigate } from "react-router-dom";
 import { Helmet } from "react-helmet-async";
 import { usePrayerTimes } from "@/hooks/usePrayerTimes";
+import { useAppSettings } from "@/context/AppSettingsContext";
 import { useAthanNotification } from "@/hooks/useAthanNotification";
 import { motion, AnimatePresence } from "framer-motion";
 import AthanSettingsModal from "@/components/AthanSettingsModal";
@@ -17,9 +18,18 @@ interface PrayerInfo {
   gradient: string;
 }
 
+const CALCULATION_METHOD_LABELS: Record<string, string> = {
+  karachi: "University of Islamic Sciences, Karachi",
+  isna: "Islamic Society of North America (ISNA)",
+  mwl: "Muslim World League",
+  makkah: "Umm al-Qura University, Makkah",
+  egypt: "Egyptian General Authority of Survey",
+};
+
 const PrayerTimesPage = () => {
   const navigate = useNavigate();
-  const { prayerTimes, location, hijriDate, isLoading } = usePrayerTimes();
+  const { prayerTimes, location, hijriDate, isLoading, error, locationApproximate, retry } = usePrayerTimes();
+  const { calculationMethod } = useAppSettings();
   const [currentTime, setCurrentTime] = useState(new Date());
   const [nextPrayer, setNextPrayer] = useState<string | null>(null);
   const [countdown, setCountdown] = useState<string>("");
@@ -221,9 +231,14 @@ const PrayerTimesPage = () => {
         >
           <div className="flex items-center gap-2 text-white/90 mb-3">
             <MapPin className="w-5 h-5" />
-            <span className="font-medium">{location?.city || "Loading..."}</span>
+            <span className="font-medium">{location?.city || (isLoading ? "Loading..." : "Location unavailable")}</span>
             {location?.country && <span className="text-white/60">• {location.country}</span>}
           </div>
+          {locationApproximate && !isLoading && (
+            <p className="text-white/60 text-xs mb-3">
+              Approximate location — times shown for {location?.city ?? "Krishnanagar"}.
+            </p>
+          )}
           <div className="flex justify-between items-end">
             <div>
               <p className="text-white/70 text-sm">{dayName}</p>
@@ -290,6 +305,18 @@ const PrayerTimesPage = () => {
           {isLoading ? (
             <div className="flex items-center justify-center py-12">
               <div className="w-10 h-10 border-4 border-white/30 border-t-white rounded-full animate-spin" />
+            </div>
+          ) : !prayerTimes ? (
+            <div className="text-center py-12 px-4 bg-white/10 backdrop-blur-sm rounded-2xl">
+              <p className="text-white font-semibold">{error ?? "Prayer times could not be loaded"}</p>
+              <p className="text-white/60 text-sm mt-1">Please check your connection and try again.</p>
+              <button
+                type="button"
+                onClick={retry}
+                className="mt-4 px-5 py-2 bg-white text-emerald-800 font-semibold rounded-xl hover:bg-white/90 transition-colors"
+              >
+                Try again
+              </button>
             </div>
           ) : (
             prayers.map((prayer, index) => {
@@ -383,7 +410,7 @@ const PrayerTimesPage = () => {
           className="text-center py-4"
         >
           <p className="text-white/50 text-sm">
-            Calculation Method: ISNA (Islamic Society of North America)
+            Calculation Method: {CALCULATION_METHOD_LABELS[calculationMethod] ?? calculationMethod}
           </p>
         </motion.div>
 
