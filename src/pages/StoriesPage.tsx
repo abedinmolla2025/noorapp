@@ -198,7 +198,9 @@ export default function StoriesPage() {
         {/* Premium Hero Slider */}
         {showLandingSections && (
           <section aria-labelledby="hero-slider-heading">
-            <h2 id="hero-slider-heading" className="sr-only">Featured Prophet Stories</h2>
+            <h2 id="hero-slider-heading" className="text-xl font-semibold flex items-center gap-2 mb-3">
+              <Sparkles className="h-5 w-5 text-emerald-600" /> Featured Prophet Stories
+            </h2>
             <StoriesHeroSlider />
           </section>
         )}

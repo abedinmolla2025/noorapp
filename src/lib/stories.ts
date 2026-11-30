@@ -330,7 +330,12 @@ async function loadFeaturedStoriesFromDb(): Promise<Story[]> {
     .select("slug,title,title_en,seo,image_url")
     .eq("content_type", "story")
     .eq("status", "published")
+    // Deterministic order: 20 published stories share one bulk-import
+    // created_at, so created_at alone lets Postgres pick an arbitrary 10
+    // in an arbitrary order — the slider's dots/autoplay then pointed at
+    // different stories on different loads. slug is the stable public key.
     .order("created_at", { ascending: true })
+    .order("slug", { ascending: true })
     .limit(10);
   const timeout = new Promise<never>((_, reject) =>
     window.setTimeout(() => reject(new Error("featured stories database timeout")), 10000),
