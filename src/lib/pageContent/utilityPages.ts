@@ -31,7 +31,7 @@ export const prayerTimesContent: IslamicEducationalSectionProps = {
       heading: "How Prayer Times Are Calculated",
       paragraphs: [
         "Prayer times are determined by the sun's altitude relative to the horizon at your latitude and longitude on a given date. Fajr begins when the sun is a set angle below the horizon at dawn, and Isha begins when it reaches a similar angle at dusk.",
-        "Different Islamic authorities use slightly different angles (called Fajr/Isha angles), producing small variations. Noor uses the ISNA method (Islamic Society of North America) by default: 15° for Fajr and 15° for Isha, which is widely accepted in South Asia and North America.",
+        "Different Islamic authorities use slightly different angles (called Fajr/Isha angles), producing small variations. Noor uses the University of Islamic Sciences, Karachi method by default: 18° for Fajr and 18° for Isha, which is widely followed in South Asia.",
         "Dhuhr is derived from solar noon, Asr from the Shafi'i shadow-length formula, and Maghrib from sunset. Times shift by a few minutes each day as the Earth orbits the sun.",
       ],
     },
@@ -46,7 +46,7 @@ export const prayerTimesContent: IslamicEducationalSectionProps = {
   faqs: [
     {
       q: "How accurate are the prayer times shown in Noor?",
-      a: "Noor uses your device GPS or IP location with the ISNA calculation method. Times match Aladhan.com and most South Asian mosque timetables within 1-2 minutes. For precise times, cross-check with your local mosque.",
+      a: "Noor uses your device GPS or IP location with the University of Islamic Sciences, Karachi calculation method. Times match Aladhan.com and most South Asian mosque timetables within 1-2 minutes. For precise times, cross-check with your local mosque.",
     },
     {
       q: "Why do different apps show slightly different prayer times?",
