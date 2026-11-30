@@ -38,12 +38,16 @@
 //    quran-surahs.json (same file the SPA uses for navigation) for the
 //    surah meta, so a slow external API can never stall the edge response.
 //    Meta is identical; the body is a compact surah header, not full ayahs.
-// 4. Unknown ROUTES (no prerender branch) fall through to the SPA shell
-//    (today's soft-404 behaviour) instead of the Vercel 404. Real 404s for
-//    unknown routes are Phase 5's job (it needs the known-routes list,
-//    including /admin and /demo, decided carefully). Unknown DETAIL slugs
-//    (a known route pattern with a nonexistent entity) DO return 404 +
-//    noindex, exactly as the Vercel code did.
+// 4. Unknown ROUTES (no prerender branch, no App.tsx route pattern) get
+//    a genuine 404 + noindex from the middleware (Phase 5, M-05) instead
+//    of the Vercel 404 page — the body is the app's own "Page not found"
+//    copy, injected into the SPA shell so the client still renders the
+//    NotFound view. Known SPA routes the prerender does not cover
+//    (notably /hadith/sahih-bukhari/:lang/:chapterId/:hadithNumber) pass
+//    through to the shell via isKnownSpaRoute(). /admin* and /demo/*
+//    still pass through untouched (see 5). Unknown DETAIL slugs (a known
+//    route pattern with a nonexistent entity) return 404 + noindex,
+//    exactly as the Vercel code did.
 // 5. /admin* and /demo/* pass through untouched (the Vercel rewrites sent
 //    /admin straight to /app.html, bypassing prerender; /demo routes have
 //    no prerender branch and must keep working in the SPA).
@@ -593,8 +597,15 @@ async function resolveRoute(env, request, origin, routePath) {
   // ── Legacy canonical redirects ─────────────────────────────────────
   const redirect = CANONICAL_REDIRECTS.get(decodedPath);
   if (redirect) return { redirect: `${origin}${redirect}` };
-  const sahihLang = decodedPath.match(/^\/sahih-al-bukhari\/(bangla|english|urdu)$/);
-  if (sahihLang) return { redirect: `${origin}/hadith/sahih-bukhari/${sahihLang[1]}` };
+  // Legacy /sahih-al-bukhari/:lang → /hadith/sahih-bukhari/:lang (M-13).
+  // Canonical langs redirect as-is; aliases (bn/bengali/en/ur) redirect
+  // to their canonical form via normalizeHadithLang. Unknown values fall
+  // through to the genuine 404 below.
+  const sahihLang = decodedPath.match(/^\/sahih-al-bukhari\/([^/]+)$/);
+  if (sahihLang) {
+    const lang = normalizeHadithLang(sahihLang[1]);
+    if (lang) return { redirect: `${origin}/hadith/sahih-bukhari/${lang}` };
+  }
 
   const ogDefault = DEFAULT_OG(origin);
 
@@ -1529,6 +1540,53 @@ async function resolveRouteRest(env, request, origin, routePath) {
   return null;
 }
 
+// ─── Known SPA routes (Phase 5, M-05) ──────────────────────────────────
+// Mirror of the client route table in src/App.tsx, used ONLY for the
+// unknown-route 404 decision in onRequest: a path that matches no
+// prerender branch AND no pattern here gets a genuine 404. A path that
+// matches a pattern here passes through to the SPA shell untouched, so
+// deep links and refresh keep working.
+//
+// Deliberate strictness notes:
+// - /quran/:surahId(/:ayahId) is numeric-only here, matching the
+//   prerender's own surah branch: /quran/abc is not a real surah route
+//   and gets a 404 (the SPA has no numeric-free surah page).
+// - /hadith/sahih-bukhari/:lang/:chapterId/:hadithNumber (three segments)
+//   is the ONE App.tsx route the prerender does not cover; it must pass
+//   through (its meta stays the generic shell meta — a Phase 4 gap, not
+//   a 404).
+// - /admin* and /demo/* are NOT listed here: they are passed through
+//   earlier in onRequest (admin is authenticated and unindexed; demo
+//   routes exist only in the local preview build behind
+//   VITE_ENABLE_DEMO_ROUTES). Unknown /admin/* sub-paths therefore keep
+//   today's soft-404 behaviour — a deliberate, documented exception.
+// - /names is not listed: it redirects (CANONICAL_REDIRECTS) before
+//   this check runs.
+const KNOWN_SPA_ROUTE_PATTERNS = [
+  /^\/$/,
+  // Tier 1 static + hub + client-only routes (exact paths).
+  /^\/(99-names|about|baby-names|calendar|contact|download|dua|hadith|islamic-app|prayer-guide|prayer-times|privacy-policy|qibla|quiz|sitemap|sources|stories|tasbih|terms|settings|notifications|quran)$/,
+  // Quran detail (numeric only).
+  /^\/quran\/\d+(?:\/\d+)?$/,
+  // Hadith routes.
+  /^\/hadith\/sahih-bukhari$/,
+  /^\/hadith\/sahih-bukhari\/[^/]+$/,
+  /^\/hadith\/sahih-bukhari\/[^/]+\/[^/]+$/,
+  /^\/hadith\/sahih-bukhari\/[^/]+\/[^/]+\/[^/]+$/,
+  /^\/hadith\/h\/[^/]+$/,
+  /^\/hadith\/[^/]+$/,
+  // Dua / stories / quiz / names detail routes.
+  /^\/dua\/category\/[^/]+$/,
+  /^\/dua\/[^/]+$/,
+  /^\/stories\/category\/[^/]+$/,
+  /^\/stories\/[^/]+(?:\/trailer)?$/,
+  /^\/quiz\/[^/]+$/,
+  /^\/baby-names\/[^/]+$/,
+  /^\/99-names\/[^/]+$/,
+];
+const isKnownSpaRoute = (routePath) =>
+  KNOWN_SPA_ROUTE_PATTERNS.some((pattern) => pattern.test(routePath));
+
 // ─── Middleware entry point ────────────────────────────────────────────
 export async function onRequest(context) {
   const { request, env, next } = context;
@@ -1555,9 +1613,23 @@ export async function onRequest(context) {
     const origin = url.origin;
     let meta = await resolveRoute(env, request, origin, routePath);
     if (!meta) meta = await resolveRouteRest(env, request, origin, routePath);
-    // Unknown route: fall through to the SPA shell (today's soft-404
-    // behaviour). Real 404s for unknown routes are Phase 5's job.
-    if (!meta) return next();
+    // Unknown route (Phase 5, M-05): a path that is no prerender branch
+    // and no known SPA route gets a genuine 404 with the app's own
+    // "Page not found" copy (mirrors src/pages/NotFound.tsx) — never the
+    // shell with 200, never a redirect to the homepage. A known SPA route
+    // the prerender does not cover passes through to the shell untouched.
+    if (!meta) {
+      if (isKnownSpaRoute(routePath)) return next();
+      meta = {
+        status: 404,
+        robots: "noindex,nofollow",
+        title: "Page Not Found | Noor",
+        description: "This page could not be found. Browse Quran, Hadith, Dua, stories and prayer times on Noor.",
+        canonical: `${origin}/`,
+        ogImage: `${origin}/og-image.png`,
+        body: `<main class="mx-auto max-w-5xl px-4 py-10"><h1 class="text-4xl font-bold">404</h1><p class="mt-4 text-xl text-muted-foreground">Oops! Page not found</p><p class="mt-4"><a class="underline" href="/">Return to Home</a></p></main>`,
+      };
+    }
     if (meta.redirect) return Response.redirect(meta.redirect, 301);
 
     // Load the SPA shell from the deployment and inject the meta.
@@ -1581,6 +1653,9 @@ export async function onRequest(context) {
         "Cache-Control": "public, max-age=0, s-maxage=300, stale-while-revalidate=300",
         "X-Noor-Prerender": "v101",
         "X-Noor-OG-Image": meta.storyOgImage || "default",
+        // Phase 5 (M-05): machine-readable noindex on every error page,
+        // alongside the <meta name="robots"> tag inject() adds.
+        ...(meta.status && meta.status >= 400 ? { "X-Robots-Tag": "noindex, nofollow" } : {}),
       },
     });
   } catch (error) {
