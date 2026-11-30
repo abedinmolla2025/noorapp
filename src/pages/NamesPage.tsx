@@ -36,12 +36,28 @@ type NameMeta = {
   source?: string;
   origin?: string;
   reference?: string;
+  /** Per-script spelling variants, e.g. { english: ["Ayesha", "Aisha"], bengali: ["আয়েশা", "আয়শা"] } */
+  search_aliases?: { arabic?: string[]; bengali?: string[]; english?: string[] };
 };
 
 const safeParseMeta = (meta: unknown): NameMeta => {
   if (!meta || typeof meta !== "object") return {};
   const m = meta as Record<string, unknown>;
   const pick = (k: string) => (typeof m[k] === "string" ? (m[k] as string) : undefined);
+  const pickStrArray = (v: unknown): string[] | undefined => {
+    if (!Array.isArray(v)) return undefined;
+    const out = v.filter((x): x is string => typeof x === "string");
+    return out.length > 0 ? out : undefined;
+  };
+  const rawAliases = m["search_aliases"];
+  const search_aliases =
+    rawAliases && typeof rawAliases === "object"
+      ? {
+          arabic: pickStrArray((rawAliases as Record<string, unknown>)["arabic"]),
+          bengali: pickStrArray((rawAliases as Record<string, unknown>)["bengali"]),
+          english: pickStrArray((rawAliases as Record<string, unknown>)["english"]),
+        }
+      : undefined;
   return {
     bn_name: pick("bn_name"),
     pronunciation: pick("pronunciation"),
@@ -49,6 +65,7 @@ const safeParseMeta = (meta: unknown): NameMeta => {
     source: pick("source"),
     origin: pick("origin"),
     reference: pick("reference"),
+    search_aliases,
   };
 };
 
@@ -138,6 +155,21 @@ const NamesPage = () => {
 
   const totalCount = namesQuery.data?.pages?.[0]?.total ?? null;
 
+  // M-11: the search filter below runs over `allRows`, but only 200 rows
+  // load initially and more arrive solely via the manual "Load more"
+  // button — so a name outside the loaded pages (e.g. Aisha, which is not
+  // in the first 200 rows) is unfindable. While a query is active, keep
+  // fetching the remaining pages in the background so search covers the
+  // whole collection (1,201 rows). Stops on error and when no pages
+  // remain; the fetched pages stay cached for browsing afterwards.
+  const trimmedQuery = q.trim();
+  const { hasNextPage, isFetchingNextPage, isError: namesIsError, fetchNextPage } = namesQuery;
+  useEffect(() => {
+    if (!trimmedQuery) return;
+    if (namesIsError || isFetchingNextPage || !hasNextPage) return;
+    fetchNextPage();
+  }, [trimmedQuery, namesIsError, isFetchingNextPage, hasNextPage, fetchNextPage]);
+
   const filteredBase = useMemo(() => {
     const query = q.trim().toLowerCase();
 
@@ -180,6 +212,14 @@ const NamesPage = () => {
 
     return quickFiltered.filter((n) => {
       const meta = safeParseMeta(n.metadata);
+      // search_aliases carries the spelling variants (e.g. "Ayesha" /
+      // "আয়শা" for Aisha) — without them only the single stored spelling
+      // is findable.
+      const aliasText = [
+        ...(meta.search_aliases?.arabic ?? []),
+        ...(meta.search_aliases?.bengali ?? []),
+        ...(meta.search_aliases?.english ?? []),
+      ].join(" ");
       const parts = [
         n.title,
         n.title_arabic ?? "",
@@ -192,6 +232,7 @@ const NamesPage = () => {
         meta.source ?? "",
         meta.origin ?? "",
         meta.reference ?? "",
+        aliasText,
       ];
       return parts.join(" ").toLowerCase().includes(query);
     });

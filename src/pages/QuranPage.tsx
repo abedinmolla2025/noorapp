@@ -4,6 +4,7 @@ import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { Helmet } from "react-helmet-async";
 import { motion, AnimatePresence } from "framer-motion";
 import { useQuranData, Surah } from "@/hooks/useQuranData";
+import { surahMatchesQuery } from "@/lib/quranSearch";
 import SurahReader from "@/components/SurahReader";
 import surahIntros from "@/data/surah-intros.json";
 
@@ -46,15 +47,14 @@ const QuranPage = () => {
     setSelectedSurah(surahByNumber.get(surahNumberParam) ?? null);
   }, [surahNumberParam, surahByNumber]);
 
-  const filteredSurahs = useMemo(() => {
-    const q = searchQuery.toLowerCase();
-    return surahs.filter(
-      (surah) =>
-        surah.englishName.toLowerCase().includes(q) ||
-        surah.name.includes(searchQuery) ||
-        surah.number.toString().includes(searchQuery)
-    );
-  }, [surahs, searchQuery]);
+  // Tolerant matching (M-11): the API spells it "Al-Baqara" (a plain
+  // substring match could never find "Baqarah"), and there is no Bengali
+  // name in the surah data at all, so "বাকারা" could never match either.
+  // surahMatchesQuery normalises transliteration variants in both scripts.
+  const filteredSurahs = useMemo(
+    () => surahs.filter((surah) => surahMatchesQuery(surah, searchQuery)),
+    [surahs, searchQuery]
+  );
 
   // Featured surahs for quick access
   const featuredSurahs = useMemo(
