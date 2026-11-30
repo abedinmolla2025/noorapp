@@ -5,6 +5,37 @@
   Referrer-Policy: strict-origin-when-cross-origin
   Permissions-Policy: camera=(), microphone=(), geolocation=(self)
   Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' https://pagead2.googlesyndication.com https://*.googlesyndication.com https://adservice.google.com https://*.adservice.google.com https://adtrafficquality.google https://*.adtrafficquality.google https://www.googletagmanager.com https://www.google-analytics.com https://www.gstatic.com https://*.gstatic.com https://fonts.googleapis.com https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://fonts.gstatic.com; font-src 'self' https://fonts.gstatic.com https://fonts.googleapis.com data:; img-src 'self' data: https: blob:; connect-src 'self' wss://*.supabase.co https://*.supabase.co https://api.aladhan.com https://nominatim.openstreetmap.org https://api.alquran.cloud https://mp3quran.net https://*.mp3quran.net https://ipapi.co https://pagead2.googlesyndication.com https://*.adtrafficquality.google https://adtrafficquality.google https://googleads.g.doubleclick.net https://stats.g.doubleclick.net https://www.google-analytics.com https://www.googletagmanager.com https://fonts.googleapis.com https://cdn.jsdelivr.net; media-src 'self' https: blob:; manifest-src 'self' blob:; frame-src 'self' https://www.google.com https://www.googletagmanager.com https://googleads.g.doubleclick.net https://tpc.googlesyndication.com https://adtrafficquality.google https://*.adtrafficquality.google https://*.doubleclick.net; child-src 'self' https://www.google.com https://*.adtrafficquality.google; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'
+# Phase 9 (M-09) caching. Cloudflare _headers semantics (docs):
+# every matching rule applies, in file order; a header set twice is
+# JOINED with a comma — so a narrow rule that overrides a broad one must
+# come AFTER it and detach the header first ("! Cache-Control").
+# /assets/* is deliberately split: Vite emits content-hashed .js/.css
+# (all 129 .js + 1 .css in dist/assets are hashed), so those are immutable.
+# The other 258 files under /assets/* are UNHASHED images copied from
+# public/assets/ (card-backgrounds, dua-og, logos, nav-icons, og-images)
+# whose content can change under the same filename on a later deploy —
+# they must NOT be immutable. They get the same moderate policy as /data/*.
+/assets/*
+  Cache-Control: public, max-age=3600, stale-while-revalidate=86400
+/assets/*.js
+  ! Cache-Control
+  Cache-Control: public, max-age=31536000, immutable
+/assets/*.css
+  ! Cache-Control
+  Cache-Control: public, max-age=31536000, immutable
+# /data/* files are NOT content-hashed (e.g. sahih_bukhari_ur.json), so
+# immutable would serve stale data after a deploy that changes them.
+# Moderate policy: 1h fresh, then serve-stale-while-revalidating for up
+# to 24h. All files are static public reference data (deploy-gated,
+# never user-specific); worst case is a 24h-old translation after a rare
+# content deploy — acceptable for stable reference datasets, and it ends
+# the current re-download of the 17 MB Urdu JSON on every visit.
+# The same policy covers /quiz-questions-90.json (204 KB, fetched by
+# QuizPage on every quiz visit, also unhashed and deploy-gated).
+/data/*
+  Cache-Control: public, max-age=3600, stale-while-revalidate=86400
+/quiz-questions-90.json
+  Cache-Control: public, max-age=3600, stale-while-revalidate=86400
 /app.html
   Cache-Control: no-store, max-age=0, must-revalidate
 /index.html
