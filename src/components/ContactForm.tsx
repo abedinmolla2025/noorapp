@@ -66,6 +66,10 @@ export const ContactForm = () => {
   const attachmentInputRef = useRef<HTMLInputElement>(null);
   const [submitting, setSubmitting] = useState(false);
   const [submitted, setSubmitted] = useState(false);
+  // M-04: true when the message was saved but the email notification
+  // step failed or was never confirmed — the visitor must see the honest
+  // state, never a plain success.
+  const [emailFailed, setEmailFailed] = useState(false);
   const { toast } = useToast();
 
   const validateEmail = (value: string) => {
@@ -132,6 +136,7 @@ export const ContactForm = () => {
     }
 
     setSubmitting(true);
+    setEmailFailed(false);
     try {
       const selectedPageLabel = APP_PAGES.find((p) => p.value === page)?.label || page;
       const selectedIssueLabel = ISSUE_TYPES.find((i) => i.value === issueType)?.label || issueType;
@@ -170,26 +175,49 @@ export const ContactForm = () => {
 
       if (error) throw error;
 
-      // Also send email notification via Vercel API (fire and forget, don't block UI)
-      fetch("/api/send-contact-email", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          name: name.trim() || "Anonymous Visitor",
-          email: email.trim(),
-          subject: finalSubject,
-          message: message.trim() || "(No detailed message provided by user)",
-          page: selectedPageLabel,
-          issueType: selectedIssueLabel,
-          attachmentUrl,
-        }),
-      }).catch((err) => console.error("Email notification failed:", err));
+      // M-04: the email notification is AWAITED, not fire-and-forget.
+      // Success is shown only when the email step confirms it; a failed
+      // email step still leaves the message saved in the database, and
+      // the visitor sees that honest state instead of a false success.
+      let emailOk = false;
+      try {
+        const emailRes = await fetch("/api/send-contact-email", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            name: name.trim() || "Anonymous Visitor",
+            email: email.trim(),
+            subject: finalSubject,
+            message: message.trim() || "(No detailed message provided by user)",
+            page: selectedPageLabel,
+            issueType: selectedIssueLabel,
+            attachmentUrl,
+          }),
+        });
+        if (emailRes.ok) {
+          const data = await emailRes.json().catch(() => null);
+          emailOk = Boolean(data && data.success);
+        } else {
+          console.error("Email notification failed:", emailRes.status);
+        }
+      } catch (err) {
+        console.error("Email notification failed:", err);
+      }
 
+      setEmailFailed(!emailOk);
       setSubmitted(true);
-      toast({
-        title: "Message Sent Successfully!",
-        description: "Jazakallah Khair. We have received your support request and will review it soon.",
-      });
+      if (emailOk) {
+        toast({
+          title: "Message Sent Successfully!",
+          description: "Jazakallah Khair. We have received your support request and will review it soon.",
+        });
+      } else {
+        toast({
+          title: "Message saved — email notification failed",
+          description:
+            "Your message was saved and our team can see it, but the email notification did not go through. Please email support@noorapp.in directly if your matter is urgent.",
+        });
+      }
 
       setName("");
       setEmail("");
@@ -213,6 +241,31 @@ export const ContactForm = () => {
   };
 
   if (submitted) {
+    if (emailFailed) {
+      return (
+        <section className="animate-in fade-in slide-in-from-bottom-2 duration-500 rounded-2xl border border-[#E5E7EB] bg-white p-7 text-center shadow-[0_8px_30px_rgba(0,0,0,0.06)] sm:p-10">
+          <div className="mx-auto flex h-16 w-16 items-center justify-center rounded-full bg-amber-500/10 text-amber-600 ring-8 ring-amber-500/5">
+            <AlertTriangle className="h-8 w-8" strokeWidth={2.2} />
+          </div>
+          <h3 className="mt-6 text-xl font-bold tracking-tight text-slate-950">Message saved — email notification failed</h3>
+          <p className="mx-auto mt-3 max-w-md text-sm leading-6 text-slate-500">
+            Your message was saved and our support team can see it, but the email notification did not go through. If your
+            matter is urgent, please email us directly at support@noorapp.in.
+          </p>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => {
+              setSubmitted(false);
+              setEmailFailed(false);
+            }}
+            className="mt-7 h-11 rounded-xl border-slate-200 px-5 font-semibold text-slate-700 transition-all hover:border-[#16A34A]/40 hover:bg-[#16A34A]/5 hover:text-[#15803D]"
+          >
+            Send Another Message / আরেকটি বার্তা পাঠান
+          </Button>
+        </section>
+      );
+    }
     return (
       <section className="animate-in fade-in slide-in-from-bottom-2 duration-500 rounded-2xl border border-[#E5E7EB] bg-white p-7 text-center shadow-[0_8px_30px_rgba(0,0,0,0.06)] sm:p-10">
         <div className="mx-auto flex h-16 w-16 items-center justify-center rounded-full bg-[#16A34A]/10 text-[#16A34A] ring-8 ring-[#16A34A]/5">
@@ -225,7 +278,10 @@ export const ContactForm = () => {
         <Button
           variant="outline"
           size="sm"
-          onClick={() => setSubmitted(false)}
+          onClick={() => {
+            setSubmitted(false);
+            setEmailFailed(false);
+          }}
           className="mt-7 h-11 rounded-xl border-slate-200 px-5 font-semibold text-slate-700 transition-all hover:border-[#16A34A]/40 hover:bg-[#16A34A]/5 hover:text-[#15803D]"
         >
           Send Another Message / আরেকটি বার্তা পাঠান
