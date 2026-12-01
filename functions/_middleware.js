@@ -1591,11 +1591,21 @@ const isKnownSpaRoute = (routePath) =>
 export async function onRequest(context) {
   const { request, env, next } = context;
   const url = new URL(request.url);
+  const isPreviewPagesHost = url.hostname.endsWith(".noorapp-emv.pages.dev") && url.hostname !== "noorapp-emv.pages.dev";
+  const withPreviewNoindex = (response) => {
+    if (!isPreviewPagesHost) return response;
+    const headers = new Headers(response.headers);
+    if (!/\bnoindex\b/i.test(headers.get("X-Robots-Tag") || "")) {
+      headers.set("X-Robots-Tag", response.status >= 400 ? "noindex, nofollow" : "noindex");
+    }
+    return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+  };
+  const nextWithPreviewNoindex = async () => withPreviewNoindex(await next());
   const routePath = url.pathname.replace(/\/+$/, "") || "/";
 
   // Only GET is prerendered. Everything else (and every route the
   // middleware must not touch) passes through unchanged.
-  if (request.method !== "GET") return next();
+  if (request.method !== "GET") return nextWithPreviewNoindex();
   if (
     routePath.startsWith("/api/") ||
     routePath.startsWith("/admin") ||
@@ -1606,7 +1616,7 @@ export async function onRequest(context) {
     routePath === "/robots.txt" ||
     /\.(png|jpe?g|gif|svg|webp|ico|css|js|mjs|json|txt|xml|webmanifest|map|mp3|wav|ogg|woff2?|ttf|otf|pdf)$/i.test(routePath)
   ) {
-    return next();
+    return nextWithPreviewNoindex();
   }
 
   try {
@@ -1619,7 +1629,7 @@ export async function onRequest(context) {
     // shell with 200, never a redirect to the homepage. A known SPA route
     // the prerender does not cover passes through to the shell untouched.
     if (!meta) {
-      if (isKnownSpaRoute(routePath)) return next();
+      if (isKnownSpaRoute(routePath)) return nextWithPreviewNoindex();
       meta = {
         status: 404,
         robots: "noindex,nofollow",
@@ -1630,14 +1640,17 @@ export async function onRequest(context) {
         body: `<main class="mx-auto max-w-5xl px-4 py-10"><h1 class="text-4xl font-bold">404</h1><p class="mt-4 text-xl text-muted-foreground">Oops! Page not found</p><p class="mt-4"><a class="underline" href="/">Return to Home</a></p></main>`,
       };
     }
-    if (meta.redirect) return Response.redirect(meta.redirect, 301);
+    if (meta.redirect) return withPreviewNoindex(Response.redirect(meta.redirect, 301));
 
     // Load the SPA shell from the deployment and inject the meta.
     let shell = await readAssetText(env, request, "/app.html");
     if (!shell) shell = await readAssetText(env, request, "/index.html");
-    if (!shell) return next();
+    if (!shell) return nextWithPreviewNoindex();
 
-    let html = inject(shell, { ...meta, origin });
+    const robots = isPreviewPagesHost && !(meta.robots && meta.robots.startsWith("noindex"))
+      ? "noindex,follow"
+      : meta.robots;
+    let html = inject(shell, { ...meta, robots, origin });
     // AdSense script is stripped on 404/noindex responses (Vercel parity).
     if ((meta.status && meta.status >= 400) || (meta.robots && meta.robots.startsWith("noindex"))) {
       html = html.replace(/<script[^>]*adsbygoogle[^>]*>[\s\S]*?<\/script>/gi, "");
@@ -1646,7 +1659,7 @@ export async function onRequest(context) {
     if (!meta.status || meta.status === 200) {
       html = html.replace("</head>", `${CUSTOM_STYLES}</head>`);
     }
-    return new Response(html, {
+    return withPreviewNoindex(new Response(html, {
       status: meta.status || 200,
       headers: {
         "Content-Type": "text/html; charset=utf-8",
@@ -1657,11 +1670,11 @@ export async function onRequest(context) {
         // alongside the <meta name="robots"> tag inject() adds.
         ...(meta.status && meta.status >= 400 ? { "X-Robots-Tag": "noindex, nofollow" } : {}),
       },
-    });
+    }));
   } catch (error) {
     // Never break the site: any middleware failure falls through to the
     // plain SPA shell (the user still gets a working app; crawlers see
     // the generic shell, as they do today).
-    return next();
+    return nextWithPreviewNoindex();
   }
 }
