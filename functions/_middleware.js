@@ -24,10 +24,9 @@
 //   falls through to the SPA shell via context.next()).
 //
 // Deliberate differences from the Vercel original (all recorded here):
-// 1. ORIGIN is the request origin (dynamic). The Vercel code hardcodes
-//    https://noorapp.in; on the preview, canonical/OG must match the
-//    serving host (M-12). On production the request origin IS noorapp.in,
-//    so production output is unchanged.
+// 1. SITE_ORIGIN is the explicitly configured production apex origin.
+//    Canonical and OG URLs use it on both production and preview; preview
+//    responses remain noindexed. Legacy redirects stay on the preview host.
 // 2. The bot-facing body is COMPACT, not the Vercel full-body builders:
 //    title + description + the real content already fetched for the meta
 //    (Arabic text, translation, story excerpt, name meanings) + key links.
@@ -60,6 +59,7 @@
 //    missing env var.
 //
 // Web-standard APIs only — no Node APIs, no `process.env`, no secrets.
+import { SITE_HOST, SITE_ORIGIN, WWW_HOST } from "../src/lib/site-origin.ts";
 
 // ─── Small helpers (copied from api/prerender.js) ──────────────────────
 const esc = (s) => {
@@ -591,12 +591,12 @@ async function getNoindexSlugs(env, request) {
   };
 }
 
-async function resolveRoute(env, request, origin, routePath) {
+async function resolveRoute(env, request, origin, routePath, redirectOrigin = origin) {
   const decodedPath = decodeURIComponent(routePath);
 
   // ── Legacy canonical redirects ─────────────────────────────────────
   const redirect = CANONICAL_REDIRECTS.get(decodedPath);
-  if (redirect) return { redirect: `${origin}${redirect}` };
+  if (redirect) return { redirect: `${redirectOrigin}${redirect}` };
   // Legacy /sahih-al-bukhari/:lang → /hadith/sahih-bukhari/:lang (M-13).
   // Canonical langs redirect as-is; aliases (bn/bengali/en/ur) redirect
   // to their canonical form via normalizeHadithLang. Unknown values fall
@@ -604,7 +604,7 @@ async function resolveRoute(env, request, origin, routePath) {
   const sahihLang = decodedPath.match(/^\/sahih-al-bukhari\/([^/]+)$/);
   if (sahihLang) {
     const lang = normalizeHadithLang(sahihLang[1]);
-    if (lang) return { redirect: `${origin}/hadith/sahih-bukhari/${lang}` };
+    if (lang) return { redirect: `${redirectOrigin}/hadith/sahih-bukhari/${lang}` };
   }
 
   const ogDefault = DEFAULT_OG(origin);
@@ -1603,6 +1603,23 @@ export async function onRequest(context) {
   const nextWithPreviewNoindex = async () => withPreviewNoindex(await next());
   const routePath = url.pathname.replace(/\/+$/, "") || "/";
 
+  // Canonicalize only the exact production www hostname. The destination is
+  // fixed from shared configuration, never derived from an untrusted Host.
+  // Keep API requests on their original host to avoid changing POST/CORS flows.
+  if (url.hostname === WWW_HOST && routePath !== "/api" && !routePath.startsWith("/api/")) {
+    const destination = new URL(request.url);
+    destination.protocol = "https:";
+    destination.hostname = SITE_HOST;
+    destination.port = "";
+    return new Response(null, {
+      status: 308,
+      headers: {
+        Location: destination.toString(),
+        "Cache-Control": "public, max-age=3600",
+      },
+    });
+  }
+
   // Only GET is prerendered. Everything else (and every route the
   // middleware must not touch) passes through unchanged.
   if (request.method !== "GET") return nextWithPreviewNoindex();
@@ -1620,8 +1637,9 @@ export async function onRequest(context) {
   }
 
   try {
-    const origin = url.origin;
-    let meta = await resolveRoute(env, request, origin, routePath);
+    const origin = SITE_ORIGIN;
+    const redirectOrigin = isPreviewPagesHost ? url.origin : SITE_ORIGIN;
+    let meta = await resolveRoute(env, request, origin, routePath, redirectOrigin);
     if (!meta) meta = await resolveRouteRest(env, request, origin, routePath);
     // Unknown route (Phase 5, M-05): a path that is no prerender branch
     // and no known SPA route gets a genuine 404 with the app's own
