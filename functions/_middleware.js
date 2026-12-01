@@ -497,10 +497,10 @@ const getHreflangTags = (routePath, origin) => {
   if (!m) return "";
   const suffix = m[2] || "";
   return [
-    `<link rel="alternate" hreflang="bn" href="${origin}/hadith/sahih-bukhari/bangla${suffix}" />`,
-    `<link rel="alternate" hreflang="en" href="${origin}/hadith/sahih-bukhari/english${suffix}" />`,
-    `<link rel="alternate" hreflang="ur" href="${origin}/hadith/sahih-bukhari/urdu${suffix}" />`,
-    `<link rel="alternate" hreflang="x-default" href="${origin}/hadith/sahih-bukhari/english${suffix}" />`,
+    `<link rel="alternate" hreflang="bn" href="${origin}/hadith/sahih-bukhari/bangla${suffix}" data-rh="true" />`,
+    `<link rel="alternate" hreflang="en" href="${origin}/hadith/sahih-bukhari/english${suffix}" data-rh="true" />`,
+    `<link rel="alternate" hreflang="ur" href="${origin}/hadith/sahih-bukhari/urdu${suffix}" data-rh="true" />`,
+    `<link rel="alternate" hreflang="x-default" href="${origin}/hadith/sahih-bukhari/english${suffix}" data-rh="true" />`,
   ].join("\n    ");
 };
 
@@ -525,22 +525,22 @@ function inject(html, { title, description, canonical, ogImage, body, extraStruc
     structuredData(description, origin),
     extraStructuredData,
     ...(hreflangTags ? [hreflangTags] : []),
-    `<title>${esc(title)}</title>`,
+    `<title data-rh="true">${esc(title)}</title>`,
     `<meta name="description" content="${esc(description)}" data-rh="true" />`,
     `<link rel="canonical" href="${esc(canonical)}" data-rh="true" />`,
     `<meta name="robots" content="${esc(robots)}" data-rh="true" />`,
-    `<meta property="og:type" content="${getOgType(canonical)}" />`,
-    `<meta property="og:title" content="${esc(title)}" />`,
-    `<meta property="og:description" content="${esc(description)}" />`,
-    `<meta property="og:url" content="${esc(canonical)}" />`,
-    `<meta property="og:image" content="${esc(ogImage)}" />`,
+    `<meta property="og:type" content="${getOgType(canonical)}" data-rh="true" />`,
+    `<meta property="og:title" content="${esc(title)}" data-rh="true" />`,
+    `<meta property="og:description" content="${esc(description)}" data-rh="true" />`,
+    `<meta property="og:url" content="${esc(canonical)}" data-rh="true" />`,
+    `<meta property="og:image" content="${esc(ogImage)}" data-rh="true" />`,
     `<meta property="og:image:secure_url" content="${esc(ogImage)}" />`,
     `<meta property="og:image:width" content="1200" />`,
     `<meta property="og:image:height" content="630" />`,
-    `<meta name="twitter:title" content="${esc(title)}" />`,
-    `<meta name="twitter:description" content="${esc(description)}" />`,
-    `<meta name="twitter:image" content="${esc(ogImage)}" />`,
-    `<meta name="twitter:card" content="summary_large_image" />`,
+    `<meta name="twitter:title" content="${esc(title)}" data-rh="true" />`,
+    `<meta name="twitter:description" content="${esc(description)}" data-rh="true" />`,
+    `<meta name="twitter:image" content="${esc(ogImage)}" data-rh="true" />`,
+    `<meta name="twitter:card" content="summary_large_image" data-rh="true" />`,
   ];
   cleanHtml = cleanHtml.replace("<head>", `<head>\n    ${newTags.join("\n    ")}`);
   let finalHtml = cleanHtml.replace(/<div\s+id=["']root["'][^>]*>[\s\S]*?<\/div>/i, `<div id="root">${body}</div>`);
