@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "node scripts/extract-tool-data.mjs && vite build && cp dist/index.html dist/app.html",
+    "build": "node scripts/validate-vite-env.mjs && node scripts/extract-tool-data.mjs && vite build && cp dist/index.html dist/app.html",
     "build:dev": "vite build --mode development",
     "lint": "eslint .",
     "preview": "vite preview",
