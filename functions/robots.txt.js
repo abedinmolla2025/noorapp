@@ -7,6 +7,9 @@ import { SITE_ORIGIN } from "../src/lib/site-origin.ts";
 const POLICY_LINES = [
   "User-agent: Googlebot",
   "Allow: /",
+  "Disallow: /admin/",
+  "Disallow: /api/",
+  "Allow: /api/audio-proxy",
   "",
   "User-agent: Bingbot",
   "Allow: /",
@@ -21,6 +24,7 @@ const POLICY_LINES = [
   "Allow: /",
   "Disallow: /admin/",
   "Disallow: /api/",
+  "",
   "",
 ];
 

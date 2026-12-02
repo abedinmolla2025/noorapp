@@ -1592,8 +1592,9 @@ export async function onRequest(context) {
   const { request, env, next } = context;
   const url = new URL(request.url);
   const isPreviewPagesHost = url.hostname.endsWith(".noorapp-emv.pages.dev") && url.hostname !== "noorapp-emv.pages.dev";
+  const isProjectPagesHost = url.hostname === "noorapp-emv.pages.dev";
   const withPreviewNoindex = (response) => {
-    if (!isPreviewPagesHost) return response;
+    if (!isPreviewPagesHost && !isProjectPagesHost) return response;
     const headers = new Headers(response.headers);
     if (!/\bnoindex\b/i.test(headers.get("X-Robots-Tag") || "")) {
       headers.set("X-Robots-Tag", response.status >= 400 ? "noindex, nofollow" : "noindex");
