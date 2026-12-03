@@ -1,10 +1,8 @@
 # Daily Content tests — CI enforcement for the poster pipeline.
 #
-# PREPARED FILE ONLY — not yet uploaded to GitHub. Workflow files reach
-# GitHub only via browser exact file upload (the gh token has NO `workflow`
-# scope; never push this file via git). Upload target:
-#   .github/workflows/daily-content-tests.yml
-# on branch muse/daily-poster-pipeline-2026-11-15 (and main, on merge).
+# Workflow changes use GitHub's browser UI because the available CLI
+# credential lacks the `workflow` scope. Push triggers include muse, main,
+# and integration branches; pull-request triggers target muse and main.
 #
 # What it runs (exactly the commands verified locally — see
 # NOORAPP-CI-ENFORCEMENT.md): the full local verification script
@@ -32,6 +30,7 @@ on:
     branches:
       - muse/daily-poster-pipeline-2026-11-15
       - main
+      - integration/production-release-to-main
   pull_request:
     branches:
       - muse/daily-poster-pipeline-2026-11-15
@@ -63,5 +62,54 @@ jobs:
       - name: Typecheck (repo-wide)
         run: ./node_modules/.bin/tsc --noEmit
 
-      - name: Production build
-        run: npm run build
+      - name: Verify Build Guard rejects missing or empty Vite config
+        shell: bash
+        run: |
+          set -euo pipefail
+          scratch="$(mktemp -d)"
+          trap 'rm -rf "$scratch"' EXIT
+          test_url="https://ci-${GITHUB_RUN_ID}.invalid"
+          test_key="ci-only-${GITHUB_RUN_ID}"
+
+          assert_rejected() {
+            local label="$1" expected="$2"
+            shift 2
+            if "$@" >"$scratch/build.log" 2>&1; then
+              echo "FAIL: Build Guard accepted case: $label"
+              exit 1
+            fi
+            if ! grep -Fq "Build blocked: required Vite environment variable(s) are missing or empty: ${expected}." "$scratch/build.log"; then
+              echo "FAIL: case did not fail at the expected Build Guard: $label"
+              exit 1
+            fi
+            if grep -Fq "$test_url" "$scratch/build.log" || grep -Fq "$test_key" "$scratch/build.log"; then
+              echo "FAIL: test input appeared in the case log: $label"
+              exit 1
+            fi
+            echo "PASS: Build Guard rejected case: $label"
+          }
+
+          assert_rejected "both missing" "VITE_SUPABASE_URL, VITE_SUPABASE_PUBLISHABLE_KEY" env -u VITE_SUPABASE_URL -u VITE_SUPABASE_PUBLISHABLE_KEY npm run build
+          assert_rejected "URL missing" "VITE_SUPABASE_URL" env -u VITE_SUPABASE_URL "VITE_SUPABASE_PUBLISHABLE_KEY=$test_key" npm run build
+          assert_rejected "key missing" "VITE_SUPABASE_PUBLISHABLE_KEY" env -u VITE_SUPABASE_PUBLISHABLE_KEY "VITE_SUPABASE_URL=$test_url" npm run build
+          assert_rejected "both empty" "VITE_SUPABASE_URL, VITE_SUPABASE_PUBLISHABLE_KEY" env VITE_SUPABASE_URL= VITE_SUPABASE_PUBLISHABLE_KEY= npm run build
+          assert_rejected "URL empty" "VITE_SUPABASE_URL" env VITE_SUPABASE_URL= "VITE_SUPABASE_PUBLISHABLE_KEY=$test_key" npm run build
+          assert_rejected "key empty" "VITE_SUPABASE_PUBLISHABLE_KEY" env "VITE_SUPABASE_URL=$test_url" VITE_SUPABASE_PUBLISHABLE_KEY= npm run build
+
+      - name: Build with CI-only Vite test configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+          scratch="$(mktemp -d)"
+          trap 'rm -rf "$scratch"' EXIT
+          test_url="https://ci-${GITHUB_RUN_ID}.invalid"
+          test_key="ci-only-${GITHUB_RUN_ID}"
+          if ! env "VITE_SUPABASE_URL=$test_url" "VITE_SUPABASE_PUBLISHABLE_KEY=$test_key" npm run build >"$scratch/build.log" 2>&1; then
+            echo "FAIL: CI-only .invalid build failed"
+            exit 1
+          fi
+          if grep -Fq "$test_url" "$scratch/build.log" || grep -Fq "$test_key" "$scratch/build.log"; then
+            echo "FAIL: test input appeared in the successful build log"
+            exit 1
+          fi
+          echo "PASS: CI-only .invalid build succeeded; test values absent from logs"
