@@ -2778,6 +2778,14 @@ await t("edge adaptive: set_poster refuses a page-2 URL as the singular poster_u
   assert.equal(svc.tables.daily_content_publications[0].poster_url, null);
 });
 
+await t("edge adaptive: set_poster refuses a non-portrait singular page-1 URL", async () => {
+  const svc = makeSvc({ settings: [{ enabled: true }], publications: [plannedRow()] });
+  stubs.holder.svc = svc;
+  const res = await callEdge(posterBody({ poster_url: posterPageUrlFor(TODAY, "square", 1) }));
+  assert.equal(res.status, 400);
+  assert.equal(svc.tables.daily_content_publications[0].poster_url, null);
+});
+
 await t("edge adaptive: set_poster refuses a page-4 key (over the 3-page cap)", async () => {
   const svc = makeSvc({
     settings: [{ enabled: true }],
@@ -2790,6 +2798,98 @@ await t("edge adaptive: set_poster refuses a page-4 key (over the 3-page cap)", 
   }));
   assert.equal(res.status, 400);
   assert.equal(res.json.ok, false);
+});
+
+await t("edge adaptive: set_poster rejects a URL that does not match its map key", async () => {
+  const svc = makeSvc({ settings: [{ enabled: true }], publications: [plannedRow()] });
+  stubs.holder.svc = svc;
+  const res = await callEdge(posterBody({
+    poster_urls: { portrait: posterUrlFor(TODAY), "portrait-p2": posterPageUrlFor(TODAY, "square", 3) },
+    poster_checksums: { portrait: "a".repeat(64), "portrait-p2": "b".repeat(64) },
+  }));
+  assert.equal(res.status, 400);
+  assert.equal(svc.tables.daily_content_publications[0].poster_url, null);
+});
+
+await t("edge adaptive: set_poster rejects an adaptive URL from another date", async () => {
+  const svc = makeSvc({ settings: [{ enabled: true }], publications: [plannedRow()] });
+  stubs.holder.svc = svc;
+  const res = await callEdge(posterBody({
+    poster_urls: {
+      portrait: posterUrlFor(TODAY),
+      "portrait-p2": posterPageUrlFor("2026-11-17", "portrait", 2),
+    },
+    poster_checksums: { portrait: "a".repeat(64), "portrait-p2": "b".repeat(64) },
+  }));
+  assert.equal(res.status, 400);
+  assert.equal(svc.tables.daily_content_publications[0].poster_url, null);
+});
+
+await t("edge adaptive: page-1 portrait checksum map matches singular checksum", async () => {
+  const svc = makeSvc({ settings: [{ enabled: true }], publications: [plannedRow()] });
+  stubs.holder.svc = svc;
+  const checksumMismatch = await callEdge(posterBody({
+    poster_urls: { portrait: posterUrlFor(TODAY) },
+    poster_checksums: { portrait: "b".repeat(64) },
+  }));
+  assert.equal(checksumMismatch.status, 400);
+  assert.match(checksumMismatch.json.error, /poster_checksums\.portrait must match poster_checksum/);
+  assert.equal(svc.tables.daily_content_publications[0].poster_url, null);
+});
+
+await t("edge adaptive: URL and checksum maps must have identical keys", async () => {
+  const svc = makeSvc({ settings: [{ enabled: true }], publications: [plannedRow()] });
+  stubs.holder.svc = svc;
+  const res = await callEdge(posterBody({
+    poster_urls: { portrait: posterUrlFor(TODAY), "portrait-p2": posterPageUrlFor(TODAY, "portrait", 2) },
+    poster_checksums: { portrait: "a".repeat(64) },
+  }));
+  assert.equal(res.status, 400);
+  assert.match(res.json.error, /poster_urls and poster_checksums must have identical keys/);
+  assert.equal(svc.tables.daily_content_publications[0].poster_url, null);
+});
+
+await t("edge adaptive: publish gate accepts page 3 and rejects page 4 or wrong-date maps", async () => {
+  const base = {
+    kolkataDate: TODAY,
+    poster: {
+      url: posterUrlFor(TODAY),
+      urls: {
+        portrait: posterUrlFor(TODAY),
+        "portrait-p2": posterPageUrlFor(TODAY, "portrait", 2),
+        "portrait-p3": posterPageUrlFor(TODAY, "portrait", 3),
+      },
+      assetId: `poster:${TODAY}`,
+      storagePath: `daily-content-posters/${TODAY}/portrait.png`,
+      checksum: "a".repeat(64),
+      checksums: {
+        portrait: "a".repeat(64),
+        "portrait-p2": "b".repeat(64),
+        "portrait-p3": "c".repeat(64),
+      },
+      sceneId: "intention-sunrise",
+      generatedAt: `${TODAY}T02:00:00.000Z`,
+    },
+  };
+  assert.equal(edgeMod.gateEvalFinalizedAssetIntegrity(base).pass, true);
+  const page4 = {
+    ...base,
+    poster: {
+      ...base.poster,
+      urls: { ...base.poster.urls, "portrait-p4": posterPageUrlFor(TODAY, "portrait", 4) },
+      checksums: { ...base.poster.checksums, "portrait-p4": "d".repeat(64) },
+    },
+  };
+  assert.equal(edgeMod.gateEvalFinalizedAssetIntegrity(page4).pass, false);
+  const wrongDate = {
+    ...base,
+    poster: {
+      ...base.poster,
+      urls: { portrait: posterUrlFor(TODAY), "portrait-p2": posterPageUrlFor("2026-11-17", "portrait", 2) },
+      checksums: { portrait: "a".repeat(64), "portrait-p2": "b".repeat(64) },
+    },
+  };
+  assert.equal(edgeMod.gateEvalFinalizedAssetIntegrity(wrongDate).pass, false);
 });
 
 await t("edge adaptive: multi-page set still publishes with the page-1 image", async () => {
@@ -3524,6 +3624,47 @@ await t("edge gate: parity — lib gate and edge gate agree exactly on identical
       `${name}: per-validation pass/fail`,
     );
   }
+});
+
+await t("edge gate: push claim cannot borrow wording from an unrelated dua source", async () => {
+  const input = {
+    cards: [
+      { kind: "hadith", recordRef: "hadith:h1", arabic: "ARABIC-H", bengali: "BENGALI-H", sourceLine: "Sahih al-Bukhari, Hadith 1" },
+      { kind: "dua", recordRef: "content:s1", arabic: "ARABIC-D", bengali: "BENGALI-D সওয়াব", sourceLine: "REF-D" },
+    ],
+    kolkataDate: "2026-11-17",
+    hadithRef: "hadith:h1",
+    hadithSourceLine: "Sahih al-Bukhari, Hadith 1",
+    poster: {
+      url: "http://stub/storage/v1/object/public/daily-content-posters/2026-11-17/portrait.png",
+      urls: { portrait: "http://stub/storage/v1/object/public/daily-content-posters/2026-11-17/portrait.png" },
+      assetId: "poster:2026-11-17",
+      storagePath: "daily-content-posters/2026-11-17/portrait.png",
+      checksum: "a".repeat(64),
+      checksums: { portrait: "a".repeat(64) },
+      sceneId: "intention-sunrise",
+      qcStatus: "passed",
+      generatedAt: "2026-11-17T02:00:00.000Z",
+    },
+    push: { title: "TITLE", body: "BODY সওয়াব" },
+    liveHadith: { id: "h1", book_key: "bukhari", chapter_id: 1, hadith_number: 1, arabic: "ARABIC-H", bengali: "BENGALI-H", english: null },
+    liveDuas: {
+      s1: { slug: "s1", title: "TITLE-D", content: "BENGALI-D সওয়াব", content_arabic: "ARABIC-D", metadata: { reference: "REF-D", source_type: "Dua" }, status: "published", content_type: "dua" },
+    },
+    history: [],
+    hadithCycle: 1,
+    cardCycle: 1,
+  };
+  const libVerdict = gateLib.evaluateAutonomousGate({ ...input, posterBaseUrl: "http://stub" });
+  const edgeVerdict = edgeMod.evaluateAutonomousGate(input);
+  const libClaim = libVerdict.results.find((r) => r.id === "fabricated_claims_detection");
+  const edgeClaim = edgeVerdict.results.find((r) => r.id === "fabricated_claims_detection");
+  assert.equal(libClaim.pass, false);
+  assert.equal(edgeClaim.pass, false);
+  assert.match(libClaim.detail, /push body/);
+  assert.match(edgeClaim.detail, /push body/);
+  assert.deepEqual(edgeVerdict.failed, libVerdict.failed);
+  assert.deepEqual(edgeVerdict.failed, ["fabricated_claims_detection"]);
 });
 
 await t("edge gate: fallback mode — lib and edge agree (V5/V8 skipped, V6 push-text, decision publish)", async () => {

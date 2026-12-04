@@ -270,9 +270,10 @@ t("planDay card cycle does not wrap on a partial pool", () => {
 // --- H1: endpoint forwards retry_only to the edge (real endpoint file) ---
 const endpoint = await import(path.join(dir, ".out/daily-content-run.js"));
 let capturedFetch = null;
+let downstreamResponse = { ok: true, status: 200 };
 globalThis.fetch = async (url, init) => {
   capturedFetch = { url, body: JSON.parse(init.body) };
-  return { ok: true, status: 200 };
+  return downstreamResponse;
 };
 const endpointReq = (url, auth = "Bearer test-secret") => ({
   url,
@@ -299,6 +300,18 @@ t("endpoint forwards a normal run without retry_only", async () => {
   assert.equal(capturedFetch.body.retry_only, false);
   assert.equal(capturedFetch.body.dry_run, false);
   assert.equal((await res.json()).retry_only, false);
+});
+
+t("endpoint relays downstream non-2xx as an HTTP failure", async () => {
+  process.env.DAILY_CONTENT_CRON_SECRET = "test-secret";
+  downstreamResponse = { ok: false, status: 503 };
+  try {
+    const res = await endpoint.default(endpointReq("http://localhost/api/daily-content-run"));
+    assert.equal(res.status, 503);
+    assert.deepEqual(await res.json(), { ok: false, status: 503, dry_run: false, retry_only: false });
+  } finally {
+    downstreamResponse = { ok: true, status: 200 };
+  }
 });
 
 t("endpoint forwards dry_run=1 without retry_only", async () => {
@@ -1438,6 +1451,31 @@ t("gate V4: claim word that is the live source's own wording -> pass, noted", ()
   assert.equal(v.decision, "publish");
   assert.match(gateResult(v, "fabricated_claims_detection").detail, /source.s own wording/);
 });
+
+t("gate V4: push claim cannot borrow wording from an unrelated card source", () => {
+  const input = gateInput({
+    cards: [
+      { kind: "hadith", recordRef: "hadith:h1", arabic: "ARABIC-TEST", bengali: "BENGALI-TEST", sourceLine: "Sahih al-Bukhari, Hadith 1" },
+      { kind: "dua", recordRef: "content:s1", arabic: "ARABIC-s1", bengali: "BENGALI-s1 সওয়াব", sourceLine: "REF-s1" },
+    ],
+    liveDuas: { s1: { slug: "s1", title: "TITLE-s1", content: "BENGALI-s1 সওয়াব", content_arabic: "ARABIC-s1", metadata: { reference: "REF-s1", source_type: "Dua" }, status: "published", content_type: "dua" } },
+    push: { title: "TITLE", body: "BODY সওয়াব" },
+  });
+  const result = gate.evalFabricatedClaimsDetection(input);
+  assert.equal(result.pass, false);
+  assert.match(result.detail, /push body/);
+  assert.match(result.detail, /corresponding live source text/);
+});
+
+t("gate V4: push claim present in the hadith source passes", () => {
+  const bn = "BENGALI-TEST সওয়াব";
+  const result = gate.evalFabricatedClaimsDetection(gateInput({
+    cards: [{ kind: "hadith", recordRef: "hadith:h1", arabic: "ARABIC-TEST", bengali: bn, sourceLine: "Sahih al-Bukhari, Hadith 1" }],
+    liveHadith: { id: "h1", book_key: "bukhari", chapter_id: 1, hadith_number: 1, arabic: "ARABIC-TEST", bengali: bn, english: null },
+    push: { title: "TITLE", body: `BODY ${bn}` },
+  }));
+  assert.equal(result.pass, true);
+});
 t("gate V5: scene from another topic -> fail (V5 only)", () => {
   const v = gate.evaluateAutonomousGate(gateInput({ poster: gatePoster({ sceneId: "courtyard-prayer" }) }));
   assert.equal(v.decision, "hold");
@@ -1506,6 +1544,98 @@ t("gate V8: bad checksum -> fail (V8 only)", () => {
   const v = gate.evaluateAutonomousGate(gateInput({ poster: gatePoster({ checksum: "xyz" }) }));
   assert.equal(v.decision, "hold");
   assert.deepEqual(v.failed, ["finalized_asset_integrity"]);
+});
+t("gate V8: adaptive page keys and canonical page URLs pass", () => {
+  const root = "http://stub/storage/v1/object/public/daily-content-posters/2026-11-17/";
+  const v = gate.evaluateAutonomousGate(gateInput({
+    poster: gatePoster({
+      urls: {
+        portrait: `${root}portrait.png`,
+        "portrait-p2": `${root}portrait-p2.png`,
+        "portrait-p3": `${root}portrait-p3.png`,
+        square: `${root}square.png`,
+        "square-p2": `${root}square-p2.png`,
+        "square-p3": `${root}square-p3.png`,
+      },
+      checksums: {
+        portrait: "a".repeat(64),
+        "portrait-p2": "b".repeat(64),
+        "portrait-p3": "e".repeat(64),
+        square: "c".repeat(64),
+        "square-p2": "d".repeat(64),
+        "square-p3": "f".repeat(64),
+      },
+    }),
+  }));
+  assert.equal(v.decision, "publish");
+  assert.equal(gateResult(v, "finalized_asset_integrity").pass, true);
+});
+t("gate V8: adaptive map key must match the URL format and page", () => {
+  const root = "http://stub/storage/v1/object/public/daily-content-posters/2026-11-17/";
+  const v = gate.evaluateAutonomousGate(gateInput({
+    poster: gatePoster({
+      urls: { portrait: `${root}portrait.png`, "portrait-p2": `${root}square-p3.png` },
+      checksums: { portrait: "a".repeat(64), "portrait-p2": "b".repeat(64) },
+    }),
+  }));
+  assert.equal(gateResult(v, "finalized_asset_integrity").pass, false);
+});
+t("gate V8: singular poster_url remains page-1-only", () => {
+  const root = "http://stub/storage/v1/object/public/daily-content-posters/2026-11-17/";
+  const v = gate.evaluateAutonomousGate(gateInput({ poster: gatePoster({ url: `${root}portrait-p2.png` }) }));
+  assert.equal(gateResult(v, "finalized_asset_integrity").pass, false);
+  const nonPortrait = gate.evaluateAutonomousGate(gateInput({ poster: gatePoster({ url: `${root}square.png` }) }));
+  assert.equal(gateResult(nonPortrait, "finalized_asset_integrity").pass, false);
+});
+t("gate V8: portrait page-1 checksum map must match singular checksum", () => {
+  const checksumMismatch = gate.evaluateAutonomousGate(gateInput({
+    poster: gatePoster({ checksums: { portrait: "b".repeat(64) } }),
+  }));
+  assert.equal(gateResult(checksumMismatch, "finalized_asset_integrity").detail, "poster_checksums.portrait must match poster_checksum");
+});
+t("gate V8: URL and checksum maps must have identical keys", () => {
+  const root = "http://stub/storage/v1/object/public/daily-content-posters/2026-11-17/";
+  const v = gate.evaluateAutonomousGate(gateInput({
+    poster: gatePoster({
+      urls: { portrait: `${root}portrait.png`, "portrait-p2": `${root}portrait-p2.png` },
+      checksums: { portrait: "a".repeat(64) },
+    }),
+  }));
+  assert.equal(gateResult(v, "finalized_asset_integrity").detail, "poster_urls and poster_checksums must have identical keys");
+});
+t("gate V8: adaptive page-4 map key is rejected", () => {
+  const root = "http://stub/storage/v1/object/public/daily-content-posters/2026-11-17/";
+  const v = gate.evaluateAutonomousGate(gateInput({
+    poster: gatePoster({
+      urls: { portrait: `${root}portrait.png`, "portrait-p4": `${root}portrait-p4.png` },
+      checksums: { portrait: "a".repeat(64), "portrait-p4": "b".repeat(64) },
+    }),
+  }));
+  assert.equal(gateResult(v, "finalized_asset_integrity").pass, false);
+});
+t("gate V8: adaptive map URL for another date is rejected", () => {
+  const root = "http://stub/storage/v1/object/public/daily-content-posters/2026-11-17/";
+  const v = gate.evaluateAutonomousGate(gateInput({
+    poster: gatePoster({
+      urls: {
+        portrait: `${root}portrait.png`,
+        "portrait-p2": "http://stub/storage/v1/object/public/daily-content-posters/2026-11-16/portrait-p2.png",
+      },
+      checksums: { portrait: "a".repeat(64), "portrait-p2": "b".repeat(64) },
+    }),
+  }));
+  assert.equal(gateResult(v, "finalized_asset_integrity").pass, false);
+});
+t("gate V8: adaptive page-1 suffix is rejected", () => {
+  const root = "http://stub/storage/v1/object/public/daily-content-posters/2026-11-17/";
+  const v = gate.evaluateAutonomousGate(gateInput({
+    poster: gatePoster({
+      urls: { portrait: `${root}portrait.png`, square: `${root}square-p1.png` },
+      checksums: { portrait: "a".repeat(64), square: "b".repeat(64) },
+    }),
+  }));
+  assert.equal(gateResult(v, "finalized_asset_integrity").pass, false);
+  assert.match(gateResult(v, "finalized_asset_integrity").detail, /poster_urls\[square\]/);
 });
 t("gate V8: poster generated on another date -> fail", () => {
   const v = gate.evaluateAutonomousGate(gateInput({ poster: gatePoster({ generatedAt: "2026-11-16T02:00:00.000Z" }) }));

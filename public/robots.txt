@@ -1,5 +1,8 @@
 User-agent: Googlebot
 Allow: /
+Disallow: /admin/
+Disallow: /api/
+Allow: /api/audio-proxy
 
 User-agent: Bingbot
 Allow: /
