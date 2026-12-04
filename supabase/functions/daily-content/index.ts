@@ -1159,7 +1159,7 @@ function isValidPosterUrl(value: unknown, kolkataDate: string): value is string 
   const prefix = `${SUPABASE_URL}/storage/v1/object/public/daily-content-posters/`;
   if (!value.startsWith(prefix)) return false;
   const rest = value.slice(prefix.length);
-  return POSTER_FORMATS.some((f) => rest === `${kolkataDate}/${f}.png`);
+  return rest === `${kolkataDate}/portrait.png`;
 }
 
 function isValidChecksum(value: unknown): value is string {
@@ -1183,18 +1183,12 @@ function isPosterAssetKey(value: unknown): value is string {
   return m !== null && (POSTER_FORMATS as readonly string[]).includes(m[1]) && Number(m[2]) <= ADAPTIVE_MAX_PAGE;
 }
 
-function isValidPosterPageUrl(value: unknown, kolkataDate: string): value is string {
+function isValidPosterPageUrl(value: unknown, kolkataDate: string, assetKey: string): value is string {
   if (typeof value !== "string" || value.length === 0 || value.length > 500) return false;
   const prefix = `${SUPABASE_URL}/storage/v1/object/public/daily-content-posters/`;
   if (!value.startsWith(prefix)) return false;
   const rest = value.slice(prefix.length);
-  return POSTER_FORMATS.some((f) => {
-    if (rest === `${kolkataDate}/${f}.png`) return true;
-    for (let p = 2; p <= ADAPTIVE_MAX_PAGE; p++) {
-      if (rest === `${kolkataDate}/${f}-p${p}.png`) return true;
-    }
-    return false;
-  });
+  return rest === `${kolkataDate}/${assetKey}.png`;
 }
 
 // ---- Phase 3 (Hold/Quarantine) — quarantine marker (no migration) ----
@@ -1231,16 +1225,20 @@ async function handleSetPoster(svc: Svc, body: Record<string, unknown>): Promise
   const checksums = body.poster_checksums;
   if (qcStatus === "passed") {
     if (!isValidPosterUrl(posterUrl, kolkataDate)) {
-      return jsonResponse({ ok: false, error: "poster_url must be a daily-content-posters URL for this date and format" }, 400);
+      return jsonResponse({ ok: false, error: "poster_url must be a daily-content-posters portrait page-1 URL for this date" }, 400);
     }
     if (posterUrls !== undefined) {
       if (typeof posterUrls !== "object" || posterUrls === null || Array.isArray(posterUrls)) {
         return jsonResponse({ ok: false, error: "poster_urls must be an object" }, 400);
       }
       for (const [format, url] of Object.entries(posterUrls as Record<string, unknown>)) {
-        if (!isPosterAssetKey(format) || !isValidPosterPageUrl(url, kolkataDate)) {
+        if (!isPosterAssetKey(format) || !isValidPosterPageUrl(url, kolkataDate, format)) {
           return jsonResponse({ ok: false, error: `poster_urls[${format}] is not a valid poster URL` }, 400);
         }
+      }
+      const urlMap = posterUrls as Record<string, unknown>;
+      if (urlMap.portrait !== undefined && urlMap.portrait !== posterUrl) {
+        return jsonResponse({ ok: false, error: "poster_urls.portrait must match poster_url" }, 400);
       }
     }
     if (typeof sceneId !== "string" || !/^[a-z0-9-]{1,64}$/.test(sceneId)) {
@@ -1263,6 +1261,17 @@ async function handleSetPoster(svc: Svc, body: Record<string, unknown>): Promise
         if (!isPosterAssetKey(format) || !isValidChecksum(sum)) {
           return jsonResponse({ ok: false, error: `poster_checksums[${format}] must be a SHA-256 hex string` }, 400);
         }
+      }
+      const checksumMap = checksums as Record<string, unknown>;
+      if (checksumMap.portrait !== undefined && checksumMap.portrait !== checksum) {
+        return jsonResponse({ ok: false, error: "poster_checksums.portrait must match poster_checksum" }, 400);
+      }
+    }
+    if (posterUrls !== undefined && checksums !== undefined) {
+      const urlKeys = Object.keys(posterUrls as Record<string, unknown>).sort();
+      const checksumKeys = Object.keys(checksums as Record<string, unknown>).sort();
+      if (urlKeys.length !== checksumKeys.length || urlKeys.some((key, index) => key !== checksumKeys[index])) {
+        return jsonResponse({ ok: false, error: "poster_urls and poster_checksums must have identical keys" }, 400);
       }
     }
   } else {
@@ -3642,30 +3651,38 @@ export function gateEvalBengaliEditorialQuality(input: GateInputShape): GateVali
 
 export function gateEvalFabricatedClaimsDetection(input: GateInputShape): GateValidationResultShape {
   const id: ValidationId = "fabricated_claims_detection";
-  const liveTexts: string[] = [];
+  // Each card is checked against its own source; push copy is derived from
+  // the hadith card and therefore may only borrow wording from that source.
+  const verifiedCards: Array<{ card: GateCardShape; liveText: string }> = [];
   for (const card of input.cards) {
     const live = gateLiveRowForCard(card, input);
     if (!live) {
       return gateFail(id, `card ${card.recordRef} has no live row to discriminate claim wording against (fail-closed)`);
     }
-    liveTexts.push(live.bengali);
+    verifiedCards.push({ card, liveText: live.bengali });
   }
-  const texts: Array<{ where: string; text: string }> = input.cards.map((c) => ({ where: `card ${c.recordRef}`, text: c.bengali }));
+  const hadithSourceText = verifiedCards.find(({ card }) => card.recordRef.startsWith("hadith:"))?.liveText;
+  const texts: Array<{ where: string; text: string; sourceTexts: string[] }> = verifiedCards.map(({ card, liveText }) => ({
+    where: `card ${card.recordRef}`,
+    text: card.bengali,
+    sourceTexts: [liveText],
+  }));
   if (input.push) {
-    texts.push({ where: "push title", text: input.push.title });
-    texts.push({ where: "push body", text: input.push.body });
+    const pushSources = hadithSourceText ? [hadithSourceText] : [];
+    texts.push({ where: "push title", text: input.push.title, sourceTexts: pushSources });
+    texts.push({ where: "push body", text: input.push.body, sourceTexts: pushSources });
   }
   const noted: string[] = [];
-  for (const { where, text } of texts) {
+  for (const { where, text, sourceTexts } of texts) {
     if (!text) continue;
     for (const { re, label } of RELIGIOUS_CLAIM_PATTERNS) {
       const m = re.exec(text);
       if (!m) continue;
       const matched = m[0];
-      if (liveTexts.some((live) => live.includes(matched))) {
-        noted.push(`${where}: "${matched}" is the live source's own wording (${label}) — noted, pass`);
+      if (sourceTexts.some((live) => live.includes(matched))) {
+        noted.push(`${where}: "${matched}" is the corresponding live source's own wording (${label}) — noted, pass`);
       } else {
-        return gateFail(id, `${where}: claim pattern hit "${matched}" (${label}) not present in any live source text — introduced in transit`);
+        return gateFail(id, `${where}: claim pattern hit "${matched}" (${label}) not present in its corresponding live source text — introduced in transit`);
       }
     }
   }
@@ -3793,16 +3810,19 @@ export function gateEvalFinalizedAssetIntegrity(input: GateInputShape): GateVali
     return gateSkip(id, "text-only fallback: no finalized asset to verify — skipped (not passed)");
   }
   if (!isValidPosterUrl(p.url, date)) {
-    return gateFail(id, `poster_url is not a daily-content-posters URL for ${date} and a known format`);
+    return gateFail(id, `poster_url is not a daily-content-posters portrait page-1 URL for ${date}`);
   }
   if (p.urls !== undefined && p.urls !== null) {
     if (typeof p.urls !== "object" || Array.isArray(p.urls)) {
       return gateFail(id, "poster_urls must be an object");
     }
     for (const [format, url] of Object.entries(p.urls)) {
-      if (!isPosterAssetKey(format) || !isValidPosterPageUrl(url, date)) {
+      if (!isPosterAssetKey(format) || !isValidPosterPageUrl(url, date, format)) {
         return gateFail(id, `poster_urls[${format}] is not a valid poster URL`);
       }
+    }
+    if (p.urls.portrait !== undefined && p.urls.portrait !== p.url) {
+      return gateFail(id, "poster_urls.portrait must match poster_url");
     }
   }
   if (typeof p.sceneId !== "string" || !/^[a-z0-9-]{1,64}$/.test(p.sceneId)) {
@@ -3825,6 +3845,16 @@ export function gateEvalFinalizedAssetIntegrity(input: GateInputShape): GateVali
       if (!isPosterAssetKey(format) || !isValidChecksum(sum)) {
         return gateFail(id, `poster_checksums[${format}] must be a SHA-256 hex string`);
       }
+    }
+    if (p.checksums.portrait !== undefined && p.checksums.portrait !== p.checksum) {
+      return gateFail(id, "poster_checksums.portrait must match poster_checksum");
+    }
+  }
+  if (p.urls && p.checksums) {
+    const urlKeys = Object.keys(p.urls).sort();
+    const checksumKeys = Object.keys(p.checksums).sort();
+    if (urlKeys.length !== checksumKeys.length || urlKeys.some((key, index) => key !== checksumKeys[index])) {
+      return gateFail(id, "poster_urls and poster_checksums must have identical keys");
     }
   }
   if (!hasText(p.generatedAt)) {
@@ -4991,8 +5021,8 @@ async function handleFacebookPublish(body: Record<string, unknown>, svc: Svc): P
   if (!posterUrl) {
     return jsonResponse({ ok: false, error: "poster_not_ready", detail: `no finalized ${format} poster for this date` }, 409);
   }
-  if (!isValidPosterUrl(posterUrl, kolkataDate)) {
-    return jsonResponse({ ok: false, error: "poster_not_ready", detail: "poster_url failed the finalized-asset check" }, 409);
+  if (!isValidPosterPageUrl(posterUrl, kolkataDate, format)) {
+    return jsonResponse({ ok: false, error: "poster_not_ready", detail: "selected poster URL failed the finalized-asset check" }, 409);
   }
   // The log row is the Mode B decision record: created on first
   // publish (status pending, attempt 0), approved separately, then
