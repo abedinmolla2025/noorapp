@@ -224,7 +224,25 @@ export function isValidPosterUrl(value: unknown, kolkataDate: string, baseUrl: s
   const prefix = `${baseUrl}/storage/v1/object/public/daily-content-posters/`;
   if (!value.startsWith(prefix)) return false;
   const rest = value.slice(prefix.length);
-  return POSTER_FORMATS.some((f) => rest === `${kolkataDate}/${f}.png`);
+  return rest === `${kolkataDate}/portrait.png`;
+}
+
+const ADAPTIVE_MAX_PAGE = 3;
+
+function isPosterAssetKey(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  if ((POSTER_FORMATS as readonly string[]).includes(value)) return true;
+  const match = /^([a-z]+)-p([2-9])$/.exec(value);
+  return match !== null && (POSTER_FORMATS as readonly string[]).includes(match[1]) && Number(match[2]) <= ADAPTIVE_MAX_PAGE;
+}
+
+function isValidPosterPageUrl(value: unknown, kolkataDate: string, baseUrl: string, assetKey: string): value is string {
+  if (typeof value !== "string" || value.length === 0 || value.length > 500) return false;
+  if (!baseUrl) return false;
+  const prefix = `${baseUrl}/storage/v1/object/public/daily-content-posters/`;
+  if (!value.startsWith(prefix)) return false;
+  const rest = value.slice(prefix.length);
+  return rest === `${kolkataDate}/${assetKey}.png`;
 }
 
 export function isValidChecksum(value: unknown): value is string {
@@ -441,31 +459,38 @@ export function evalBengaliEditorialQuality(input: GateInput): GateValidationRes
 
 export function evalFabricatedClaimsDetection(input: GateInput): GateValidationResult {
   const id: ValidationId = "fabricated_claims_detection";
-  // The live source wording for this publication (all cards' live Bengali).
-  const liveTexts: string[] = [];
+  // Each card is checked against its own source; push copy is derived from
+  // the hadith card and therefore may only borrow wording from that source.
+  const verifiedCards: Array<{ card: GateCardInput; liveText: string }> = [];
   for (const card of input.cards) {
     const live = liveRowForCard(card, input);
     if (!live) {
       return fail(id, `card ${card.recordRef} has no live row to discriminate claim wording against (fail-closed)`);
     }
-    liveTexts.push(live.bengali);
+    verifiedCards.push({ card, liveText: live.bengali });
   }
-  const texts: Array<{ where: string; text: string }> = input.cards.map((c) => ({ where: `card ${c.recordRef}`, text: c.bengali }));
+  const hadithSourceText = verifiedCards.find(({ card }) => card.recordRef.startsWith("hadith:"))?.liveText;
+  const texts: Array<{ where: string; text: string; sourceTexts: string[] }> = verifiedCards.map(({ card, liveText }) => ({
+    where: `card ${card.recordRef}`,
+    text: card.bengali,
+    sourceTexts: [liveText],
+  }));
   if (input.push) {
-    texts.push({ where: "push title", text: input.push.title });
-    texts.push({ where: "push body", text: input.push.body });
+    const pushSources = hadithSourceText ? [hadithSourceText] : [];
+    texts.push({ where: "push title", text: input.push.title, sourceTexts: pushSources });
+    texts.push({ where: "push body", text: input.push.body, sourceTexts: pushSources });
   }
   const noted: string[] = [];
-  for (const { where, text } of texts) {
+  for (const { where, text, sourceTexts } of texts) {
     if (!text) continue;
     for (const { re, label } of RELIGIOUS_CLAIM_PATTERNS) {
       const m = re.exec(text);
       if (!m) continue;
       const matched = m[0];
-      if (liveTexts.some((live) => live.includes(matched))) {
-        noted.push(`${where}: "${matched}" is the live source's own wording (${label}) — noted, pass`);
+      if (sourceTexts.some((live) => live.includes(matched))) {
+        noted.push(`${where}: "${matched}" is the corresponding live source's own wording (${label}) — noted, pass`);
       } else {
-        return fail(id, `${where}: claim pattern hit "${matched}" (${label}) not present in any live source text — introduced in transit`);
+        return fail(id, `${where}: claim pattern hit "${matched}" (${label}) not present in its corresponding live source text — introduced in transit`);
       }
     }
   }
@@ -641,16 +666,19 @@ export function evalFinalizedAssetIntegrity(input: GateInput): GateValidationRes
     return fail(id, "poster base URL not configured — URL cannot be verified (fail-closed)");
   }
   if (!isValidPosterUrl(p.url, date, input.posterBaseUrl)) {
-    return fail(id, `poster_url is not a daily-content-posters URL for ${date} and a known format`);
+    return fail(id, `poster_url is not a daily-content-posters portrait page-1 URL for ${date}`);
   }
   if (p.urls !== undefined && p.urls !== null) {
     if (typeof p.urls !== "object" || Array.isArray(p.urls)) {
       return fail(id, "poster_urls must be an object");
     }
     for (const [format, url] of Object.entries(p.urls)) {
-      if (!(POSTER_FORMATS as readonly string[]).includes(format) || !isValidPosterUrl(url, date, input.posterBaseUrl)) {
+      if (!isPosterAssetKey(format) || !isValidPosterPageUrl(url, date, input.posterBaseUrl, format)) {
         return fail(id, `poster_urls[${format}] is not a valid poster URL`);
       }
+    }
+    if (p.urls.portrait !== undefined && p.urls.portrait !== p.url) {
+      return fail(id, "poster_urls.portrait must match poster_url");
     }
   }
   if (typeof p.sceneId !== "string" || !/^[a-z0-9-]{1,64}$/.test(p.sceneId)) {
@@ -670,9 +698,19 @@ export function evalFinalizedAssetIntegrity(input: GateInput): GateValidationRes
       return fail(id, "poster_checksums must be an object");
     }
     for (const [format, sum] of Object.entries(p.checksums)) {
-      if (!(POSTER_FORMATS as readonly string[]).includes(format) || !isValidChecksum(sum)) {
+      if (!isPosterAssetKey(format) || !isValidChecksum(sum)) {
         return fail(id, `poster_checksums[${format}] must be a SHA-256 hex string`);
       }
+    }
+    if (p.checksums.portrait !== undefined && p.checksums.portrait !== p.checksum) {
+      return fail(id, "poster_checksums.portrait must match poster_checksum");
+    }
+  }
+  if (p.urls && p.checksums) {
+    const urlKeys = Object.keys(p.urls).sort();
+    const checksumKeys = Object.keys(p.checksums).sort();
+    if (urlKeys.length !== checksumKeys.length || urlKeys.some((key, index) => key !== checksumKeys[index])) {
+      return fail(id, "poster_urls and poster_checksums must have identical keys");
     }
   }
   if (!hasText(p.generatedAt)) {
