@@ -80,7 +80,7 @@ export function classifyRetryResponse(payload) {
     failureCodes.push("business_failure");
   }
 
-  const dispatchPoster = !paused && (
+  const dispatchPoster = !paused && payload.dry_run !== true && (
     payload.healed === "planned" ||
     ["poster_pending", "poster_failed"].includes(payload.hold)
   );

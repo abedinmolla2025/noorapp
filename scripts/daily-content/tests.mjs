@@ -177,6 +177,7 @@ t("retry response: paused, dry-run, pending, and deduped outcomes retain their n
     paused: true, dispatchPoster: false, businessFailure: false, failureCodes: [],
   });
   assert.equal(workflowGuards.classifyRetryResponse({ ok: true, dry_run: true }).businessFailure, false);
+  assert.equal(workflowGuards.classifyRetryResponse({ ok: true, dry_run: true, healed: "planned" }).dispatchPoster, false);
   assert.deepEqual(workflowGuards.classifyRetryResponse({ ok: true, hold: "poster_pending" }), {
     paused: false, dispatchPoster: true, businessFailure: false, failureCodes: [],
   });
