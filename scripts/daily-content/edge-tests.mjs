@@ -146,6 +146,7 @@ function makeSvc(seed = {}) {
     // relation-does-not-exist error a missing table produces in
     // production, so the fail-open path is exercised.
     throwOnCorrectionsRead: false,
+    posterStateChangeBeforeUpdate: null,
   };
   const matches = (rows, filters) => rows.filter((r) => filters.every((f) => f(r)));
 
@@ -326,6 +327,12 @@ function makeSvc(seed = {}) {
       if (flags.zeroRowFlip && this.table === "daily_content_publications" && this.patch?.status === "published") {
         flags.zeroRowFlip = false;
         return { data: [], error: null }; // success, zero rows — no mutation
+      }
+      if (flags.posterStateChangeBeforeUpdate && this.table === "daily_content_publications" && this.patch?.poster_qc_status) {
+        const change = flags.posterStateChangeBeforeUpdate;
+        flags.posterStateChangeBeforeUpdate = null;
+        const row = tables.daily_content_publications.find((r) => r.id === change.id);
+        if (row) Object.assign(row, change.patch);
       }
       if (flags.throwOnSentUpdate && this.table === "daily_content_deliveries" && this.patch?.status === "sent") {
         flags.throwOnSentUpdate = false;
@@ -2847,6 +2854,69 @@ await t("edge adaptive: URL and checksum maps must have identical keys", async (
   assert.equal(res.status, 400);
   assert.match(res.json.error, /poster_urls and poster_checksums must have identical keys/);
   assert.equal(svc.tables.daily_content_publications[0].poster_url, null);
+});
+
+await t("edge adaptive: set_poster rejects URL map without checksum map", async () => {
+  const svc = makeSvc({ settings: [{ enabled: true }], publications: [plannedRow()] });
+  stubs.holder.svc = svc;
+  const res = await callEdge(posterBody({ poster_urls: { portrait: posterUrlFor(TODAY) } }));
+  assert.equal(res.status, 400);
+  assert.match(res.json.error, /must be supplied together/);
+  assert.equal(svc.tables.daily_content_publications[0].poster_url, null);
+});
+
+await t("edge adaptive: set_poster rejects checksum map without URL map", async () => {
+  const svc = makeSvc({ settings: [{ enabled: true }], publications: [plannedRow()] });
+  stubs.holder.svc = svc;
+  const res = await callEdge(posterBody({ poster_checksums: { portrait: "a".repeat(64) } }));
+  assert.equal(res.status, 400);
+  assert.match(res.json.error, /must be supplied together/);
+  assert.equal(svc.tables.daily_content_publications[0].poster_url, null);
+});
+
+await t("edge poster quarantine: repeated failure is idempotent and preserves quarantine state", async () => {
+  const svc = makeSvc({ settings: [{ enabled: true }], publications: [plannedRow()] });
+  stubs.holder.svc = svc;
+  const failure = { action: "set_poster", kolkata_date: TODAY, poster_qc_status: "failed", poster_error: "render failed" };
+  assert.equal((await callEdge(failure)).json.ok, true);
+  const quarantined = await callEdge(failure);
+  assert.equal(quarantined.json.ok, true);
+  assert.equal(quarantined.json.quarantined, true);
+  const row = svc.tables.daily_content_publications[0];
+  const quarantinedError = row.poster_error;
+  const quarantinedAt = row.poster_generated_at;
+  const repeated = await callEdge({ ...failure, poster_error: "third failure must not overwrite" });
+  assert.equal(repeated.json.deduped, true);
+  assert.equal(row.poster_error, quarantinedError);
+  assert.equal(row.poster_generated_at, quarantinedAt);
+});
+
+await t("edge poster CAS: stale failure cannot overwrite a concurrent successful poster", async () => {
+  const row = plannedRow();
+  const svc = makeSvc({ settings: [{ enabled: true }], publications: [row] });
+  stubs.holder.svc = svc;
+  const completedAt = new Date().toISOString();
+  svc.flags.posterStateChangeBeforeUpdate = {
+    id: row.id,
+    patch: {
+      poster_qc_status: "passed",
+      poster_error: null,
+      poster_generated_at: completedAt,
+      poster_url: posterUrlFor(TODAY),
+    },
+  };
+  const res = await callEdge({
+    action: "set_poster",
+    kolkata_date: TODAY,
+    poster_qc_status: "failed",
+    poster_error: "stale render failure",
+  });
+  assert.equal(res.status, 409);
+  assert.match(res.json.error, /affected 0 rows/);
+  assert.equal(row.poster_qc_status, "passed");
+  assert.equal(row.poster_error, null);
+  assert.equal(row.poster_generated_at, completedAt);
+  assert.equal(row.poster_url, posterUrlFor(TODAY));
 });
 
 await t("edge adaptive: publish gate accepts page 3 and rejects page 4 or wrong-date maps", async () => {

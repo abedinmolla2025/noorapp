@@ -2,6 +2,7 @@ import { appendFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
 const FAILURE_CODES = ["poster_hold", "schedule_miss", "gate_hold", "publish_failed"];
+const MAX_ADMIN_TOKEN_TTL_SECONDS = 15 * 60;
 
 export function kolkataToday(now = new Date()) {
   const parts = new Intl.DateTimeFormat("en-GB", {
@@ -105,7 +106,12 @@ export function classifyPublishResponse(payload) {
   };
 }
 
-export function verifyFinalizedPublicationRow(rows, { expectedDate, expectedStatus = "planned" }) {
+export function verifyFinalizedPublicationRow(rows, {
+  expectedDate,
+  expectedStatus = "planned",
+  expectedFormats = ["portrait", "square"],
+  expectedPageCount = 1,
+}) {
   if (!Array.isArray(rows) || rows.length !== 1) {
     throw new Error("Admin readback did not return exactly one publication row.");
   }
@@ -121,6 +127,29 @@ export function verifyFinalizedPublicationRow(rows, { expectedDate, expectedStat
   if (row?.poster_asset_id !== `poster:${expectedDate}`) throw new Error("Finalized poster asset ID does not match the date.");
   const expectedStoragePath = `daily-content-posters/${expectedDate}/portrait.png`;
   if (row?.poster_storage_path !== expectedStoragePath) throw new Error("Finalized poster storage path does not match the expected primary asset.");
+  if (!Number.isInteger(expectedPageCount) || expectedPageCount < 1 || expectedPageCount > 3) {
+    throw new Error("Expected page count must be an integer in 1..3.");
+  }
+  if (!Array.isArray(expectedFormats) || expectedFormats.length === 0 || expectedFormats.some((format) => !["portrait", "square", "wide", "story"].includes(format))) {
+    throw new Error("Expected poster formats are invalid.");
+  }
+  const urls = row?.poster_urls;
+  const checksums = row?.poster_checksums;
+  if (!urls || typeof urls !== "object" || Array.isArray(urls) || !checksums || typeof checksums !== "object" || Array.isArray(checksums)) {
+    throw new Error("Finalized poster URL/checksum maps are missing or invalid.");
+  }
+  const expectedKeys = expectedFormats.flatMap((format) => Array.from({ length: expectedPageCount }, (_, i) => i === 0 ? format : `${format}-p${i + 1}`)).sort();
+  if (JSON.stringify(Object.keys(urls).sort()) !== JSON.stringify(expectedKeys)
+      || JSON.stringify(Object.keys(checksums).sort()) !== JSON.stringify(expectedKeys)) {
+    throw new Error("Finalized poster maps are asymmetric, incomplete, or contain unexpected pages.");
+  }
+  for (const key of expectedKeys) {
+    if (typeof urls[key] !== "string" || !urls[key].trim()) throw new Error(`Finalized poster URL is missing for ${key}.`);
+    if (typeof checksums[key] !== "string" || !/^[0-9a-f]{64}$/.test(checksums[key])) throw new Error(`Finalized poster checksum is missing or invalid for ${key}.`);
+  }
+  if (urls.portrait !== row.poster_url || checksums.portrait !== row.poster_checksum) {
+    throw new Error("Finalized portrait map does not match the singular poster fields.");
+  }
 
   return {
     kolkata_date: expectedDate,
@@ -133,14 +162,14 @@ export function verifyFinalizedPublicationRow(rows, { expectedDate, expectedStat
   };
 }
 
-export async function readFinalizedPublicationAsAdmin({
+export async function readPublicationRowAsAdmin({
   fetchImpl = fetch,
   supabaseUrl,
   anonKey,
   adminEmail,
   adminPassword,
   date,
-  expectedStatus = "planned",
+  select = "kolkata_date,status,poster_asset_id,poster_storage_path,poster_url,poster_urls,poster_checksum,poster_checksums,poster_scene_id,poster_qc_status,poster_generated_at",
 }) {
   const expectedDate = validateKolkataDate(date, date);
   for (const [name, value] of Object.entries({ supabaseUrl, anonKey, adminEmail, adminPassword })) {
@@ -150,7 +179,7 @@ export async function readFinalizedPublicationAsAdmin({
   let baseUrl;
   try {
     const parsed = new URL(supabaseUrl);
-    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") throw new Error("scheme");
+    if (parsed.protocol !== "https:") throw new Error("scheme");
     baseUrl = parsed.href.replace(/\/+$/, "");
   } catch {
     throw new Error("Supabase URL is invalid.");
@@ -165,10 +194,14 @@ export async function readFinalizedPublicationAsAdmin({
   const authBody = await authResponse.json();
   const adminToken = authBody?.access_token;
   if (typeof adminToken !== "string" || !adminToken) throw new Error("Admin sign-in response did not contain an access token.");
+  const expiresIn = Number(authBody?.expires_in);
+  if (!Number.isFinite(expiresIn) || expiresIn <= 0 || expiresIn > MAX_ADMIN_TOKEN_TTL_SECONDS) {
+    throw new Error("Admin readback token expiry is missing or exceeds the 15-minute limit.");
+  }
 
   const query = new URL(`${baseUrl}/rest/v1/daily_content_publications`);
   query.searchParams.set("kolkata_date", `eq.${expectedDate}`);
-  query.searchParams.set("select", "kolkata_date,status,poster_asset_id,poster_storage_path,poster_url,poster_checksum,poster_scene_id,poster_qc_status,poster_generated_at");
+  query.searchParams.set("select", select);
   const readResponse = await fetchImpl(query, {
     headers: {
       apikey: anonKey,
@@ -178,7 +211,20 @@ export async function readFinalizedPublicationAsAdmin({
   });
   if (!readResponse.ok) throw new Error(`Admin publication readback failed (HTTP ${readResponse.status}).`);
   const rows = await readResponse.json();
-  return verifyFinalizedPublicationRow(rows, { expectedDate, expectedStatus });
+  if (!Array.isArray(rows) || rows.length !== 1 || rows[0]?.kolkata_date !== expectedDate) {
+    throw new Error("Admin publication readback did not return exactly one row for the requested date.");
+  }
+  return rows[0];
+}
+
+export async function readFinalizedPublicationAsAdmin(options) {
+  const row = await readPublicationRowAsAdmin(options);
+  return verifyFinalizedPublicationRow([row], {
+    expectedDate: options.date,
+    expectedStatus: options.expectedStatus ?? "planned",
+    expectedFormats: options.expectedFormats ?? ["portrait", "square"],
+    expectedPageCount: options.expectedPageCount ?? 1,
+  });
 }
 
 async function readStdin() {
@@ -210,6 +256,8 @@ async function main() {
       adminPassword: process.env.PROD_ADMIN_PASSWORD,
       date: process.env.DATE,
       expectedStatus: process.env.EXPECTED_ROW_STATUS || "planned",
+      expectedFormats: (process.env.EXPECTED_FORMATS || "portrait,square").split(",").filter(Boolean),
+      expectedPageCount: Number(process.env.EXPECTED_PAGE_COUNT || "1"),
     });
     console.log("ADMIN RLS READBACK VERIFIED (Admin-authenticated; token was not output):");
     console.log(" kolkata_date:", result.kolkata_date);
@@ -219,6 +267,19 @@ async function main() {
     console.log(" poster_qc_status:", result.poster_qc_status);
     console.log(" poster_scene_id_present:", result.poster_scene_id_present);
     console.log(" poster_generated_at_present:", result.poster_generated_at_present);
+    return;
+  }
+
+  if (command === "read-publication") {
+    const row = await readPublicationRowAsAdmin({
+      supabaseUrl: process.env.PROD_URL,
+      anonKey: process.env.PROD_ANON_KEY,
+      adminEmail: process.env.PROD_ADMIN_EMAIL,
+      adminPassword: process.env.PROD_ADMIN_PASSWORD,
+      date: process.env.DATE,
+      select: "kolkata_date,id,status,poster_url,poster_qc_status,poster_error,hadith_ref,hadith_source_line,cards,poster_urls,poster_checksums",
+    });
+    process.stdout.write(JSON.stringify(row));
     return;
   }
 

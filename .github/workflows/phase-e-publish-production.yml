@@ -79,10 +79,11 @@ permissions:
 jobs:
   publish:
     runs-on: ubuntu-latest
+    concurrency:
+      group: daily-content-publish-${{ inputs.kolkata_date || 'today' }}
+      cancel-in-progress: false
     env:
       PROD_URL: https://llicfiepatzgllmjhzbw.supabase.co
-      PROD_ANON_KEY: ${{ secrets.PROD_ANON_KEY }}
-      PROD_CRON_SECRET: ${{ secrets.PROD_CRON_SECRET }}
     steps:
       - name: Checkout workflow guard helper
         uses: actions/checkout@v4
@@ -99,6 +100,8 @@ jobs:
         env:
           CONFIRM: ${{ inputs.confirm }}
           KOLKATA_DATE_INPUT: ${{ inputs.kolkata_date }}
+          PROD_ANON_KEY: ${{ secrets.PROD_ANON_KEY }}
+          PROD_CRON_SECRET: ${{ secrets.PROD_CRON_SECRET }}
         run: |
           set -euo pipefail
           if [ "$CONFIRM" != "true" ]; then
@@ -118,6 +121,7 @@ jobs:
         id: publish
         env:
           DATE: ${{ steps.validate.outputs.kolkata_date }}
+          PROD_CRON_SECRET: ${{ secrets.PROD_CRON_SECRET }}
         run: |
           set -euo pipefail
           DATE="${DATE:?Validated Kolkata date is missing.}"
@@ -139,11 +143,17 @@ jobs:
           # poster — the next heal tick publishes it via
           # publishPlanned. Nothing publishes without a QC-passed
           # poster, ever.
+          source scripts/daily-content/curl-retry.sh
           for attempt in 1 2 3; do
-            RESP=$(curl -s --max-time 60 -w '\n%{http_code}' -X POST "$PROD_URL/functions/v1/daily-content" \
+            if ! daily_content_curl_with_retries 2 5 60 -X POST "$PROD_URL/functions/v1/daily-content" \
               -H 'Content-Type: application/json' \
               -H "Authorization: Bearer $PROD_CRON_SECRET" \
-              -d '{"publish_planned": true}')
+              -d '{"publish_planned": true}'; then
+              echo "Publish transport attempt $attempt exhausted its bounded curl retries."
+              if [ "$attempt" -lt 3 ]; then sleep 20; continue; fi
+              break
+            fi
+            RESP="$DAILY_CONTENT_CURL_RESPONSE"
             CODE="${RESP##*$'\n'}"
             BODY_OUT="${RESP%$'\n'*}"
             echo "Publish attempt $attempt: HTTP $CODE"
@@ -195,6 +205,7 @@ jobs:
         if: steps.publish.outputs.kolkata_date != ''
         env:
           DATE: ${{ steps.publish.outputs.kolkata_date }}
+          PROD_ANON_KEY: ${{ secrets.PROD_ANON_KEY }}
         run: |
           set -euo pipefail
           curl -s --max-time 30 "$PROD_URL/rest/v1/daily_content_publications?kolkata_date=eq.$DATE&select=kolkata_date,status,poster_asset_id,poster_storage_path,poster_url,poster_qc_status,poster_generated_at,published_at,recipients_total,recipients_sent,recipients_failed" \

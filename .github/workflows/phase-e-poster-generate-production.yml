@@ -174,14 +174,18 @@ permissions:
 jobs:
   generate-poster:
     runs-on: ubuntu-latest
+    concurrency:
+      group: daily-content-poster-${{ inputs.kolkata_date || 'today' }}
+      cancel-in-progress: false
     env:
       PROD_URL: https://llicfiepatzgllmjhzbw.supabase.co
-      PROD_ANON_KEY: ${{ secrets.PROD_ANON_KEY }}
-      PROD_ADMIN_EMAIL: ${{ secrets.PROD_ADMIN_EMAIL }}
-      PROD_ADMIN_PASSWORD: ${{ secrets.PROD_ADMIN_PASSWORD }}
-      PROD_CRON_SECRET: ${{ secrets.PROD_CRON_SECRET }}
     steps:
       - name: Validate inputs and secrets
+        env:
+          PROD_ANON_KEY: ${{ secrets.PROD_ANON_KEY }}
+          PROD_ADMIN_EMAIL: ${{ secrets.PROD_ADMIN_EMAIL }}
+          PROD_ADMIN_PASSWORD: ${{ secrets.PROD_ADMIN_PASSWORD }}
+          PROD_CRON_SECRET: ${{ secrets.PROD_CRON_SECRET }}
         run: |
           set -euo pipefail
           if [ "${{ inputs.confirm }}" != "true" ]; then
@@ -229,6 +233,10 @@ jobs:
           COMPARE: ${{ inputs.compare }}
           FORCE: ${{ inputs.force }}
           LAYOUT: ${{ inputs.layout }}
+          PROD_ANON_KEY: ${{ secrets.PROD_ANON_KEY }}
+          PROD_ADMIN_EMAIL: ${{ secrets.PROD_ADMIN_EMAIL }}
+          PROD_ADMIN_PASSWORD: ${{ secrets.PROD_ADMIN_PASSWORD }}
+          PROD_CRON_SECRET: ${{ secrets.PROD_CRON_SECRET }}
         run: |
           set -euo pipefail
           DATE="${DATE:?Validated Kolkata date is missing.}"
@@ -238,42 +246,25 @@ jobs:
           fi
           echo "kolkata_date=$DATE" >> "$GITHUB_OUTPUT"
           echo "Date: $DATE"
-          # Split flow (Phase 3): the row may be PLANNED (created by
-          # plan_only) or PUBLISHED (legacy path). Anon RLS cannot see
-          # a planned row, so read with the admin JWT (the "Admins read
-          # publications" policy already covers it — migration
-          # 202611030001, applied in production). The token is masked
-          # immediately and lives only in this step.
-          TOKEN_RESP=$(curl -s --max-time 30 -X POST "$PROD_URL/auth/v1/token?grant_type=password" \
-            -H "apikey: $PROD_ANON_KEY" -H "Content-Type: application/json" \
-            -d "{\"email\": \"$PROD_ADMIN_EMAIL\", \"password\": \"$PROD_ADMIN_PASSWORD\"}")
-          ADMIN_TOKEN=$(echo "$TOKEN_RESP" | python3 -c "
-          import json, sys
-          print(json.load(sys.stdin).get('access_token') or '')
-          ")
-          if [ -z "$ADMIN_TOKEN" ]; then
+          # Planned rows are not visible through anon RLS. The helper uses
+          # the existing Admin read path, verifies token expiry, keeps the
+          # token in memory only, and returns only the requested row.
+          if ! ROW=$(node scripts/daily-content/workflow-guards.mjs read-publication); then
             echo "Admin sign-in failed."
-            # Record the failure like a render failure (CRON-secret call —
-            # no admin token needed), so it counts toward quarantine and the
-            # text-only fallback can fire after a second failure. Best
-            # effort: set_poster 404s when no row exists for the date.
-            curl -s --max-time 30 -X POST "$PROD_URL/functions/v1/daily-content" \
+            FAILURE_BODY=$(python3 -c 'import json,os; print(json.dumps({"action":"set_poster","kolkata_date":os.environ["DATE"],"poster_qc_status":"failed","poster_error":"precheck:admin_readback_failed"}))')
+            curl -sS --max-time 30 -X POST "$PROD_URL/functions/v1/daily-content" \
               -H "Authorization: Bearer $PROD_CRON_SECRET" \
-              -H "Content-Type: application/json" \
-              -d "{\"action\":\"set_poster\",\"kolkata_date\":\"$DATE\",\"poster_qc_status\":\"failed\",\"poster_error\":\"precheck:admin_sign_in_failed\"}" || true
+              -H "Content-Type: application/json" -d "$FAILURE_BODY" || true
             exit 1
           fi
-          echo "::add-mask::$ADMIN_TOKEN"
-          ROW=$(curl -s --max-time 30 "$PROD_URL/rest/v1/daily_content_publications?kolkata_date=eq.$DATE&select=id,status,poster_url,poster_qc_status,poster_error,hadith_ref,hadith_source_line,cards" \
-            -H "apikey: $PROD_ANON_KEY" -H "Authorization: Bearer $ADMIN_TOKEN")
           mkdir -p poster-out
-          echo "$ROW" | python3 -c "
+          printf '%s' "$ROW" | DATE="$DATE" COMPARE="$COMPARE" FORCE="$FORCE" GITHUB_OUTPUT="$GITHUB_OUTPUT" python3 -c "
           import json, sys, os
           rows = json.load(sys.stdin)
           if not rows:
               print('NO PUBLICATION for', os.environ['DATE'], '— nothing to poster. Exiting cleanly.')
               sys.exit(3)
-          r = rows[0]
+          r = rows[0] if isinstance(rows, list) else rows
           status = r.get('status')
           if status == 'failed':
               print('Publication is failed for', os.environ['DATE'], '— nothing to poster. Exiting cleanly.')
@@ -326,6 +317,7 @@ jobs:
           VITE_ENABLE_DEMO_ROUTES: 'true'
           VITE_SUPABASE_URL: ${{ env.PROD_URL }}
           VITE_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.PROD_ANON_KEY }}
+          PROD_ANON_KEY: ${{ secrets.PROD_ANON_KEY }}
         run: |
           set -euo pipefail
           npm run build
@@ -340,6 +332,10 @@ jobs:
           LAYOUT: ${{ inputs.layout }}
           COMPARE: ${{ inputs.compare }}
           PLAN_MODE: ${{ steps.precheck.outputs.plan_mode }}
+          PROD_ANON_KEY: ${{ secrets.PROD_ANON_KEY }}
+          PROD_ADMIN_EMAIL: ${{ secrets.PROD_ADMIN_EMAIL }}
+          PROD_ADMIN_PASSWORD: ${{ secrets.PROD_ADMIN_PASSWORD }}
+          PROD_CRON_SECRET: ${{ secrets.PROD_CRON_SECRET }}
         run: |
           set -euo pipefail
           # Split flow: a planned row renders from its plan JSON
@@ -413,11 +409,7 @@ jobs:
                 echo "Adaptive mode: $ADAPTIVE_MODE, pages: $PAGE_COUNT"
                 if ! node scripts/daily-content/poster/upload-poster.mjs \
                     --file "$PROBE_PNG" \
-                    --object-path "$DATE/portrait.png" \
-                    --supabase-url "$PROD_URL" \
-                    --anon-key "$PROD_ANON_KEY" \
-                    --admin-email "$PROD_ADMIN_EMAIL" \
-                    --admin-password "$PROD_ADMIN_PASSWORD" > "poster-out/upload-portrait-p1.json"; then
+                    --object-path "$DATE/portrait.png" > "poster-out/upload-portrait-p1.json"; then
                   echo "Upload FAILED for portrait-p1:"
                   cat "poster-out/upload-portrait-p1.json"
                   FAILED="$FAILED portrait-p1"
@@ -453,11 +445,7 @@ jobs:
                     echo "---"
                     if ! node scripts/daily-content/poster/upload-poster.mjs \
                         --file "$PNG" \
-                        --object-path "$DATE/$OBJECT_NAME.png" \
-                        --supabase-url "$PROD_URL" \
-                        --anon-key "$PROD_ANON_KEY" \
-                        --admin-email "$PROD_ADMIN_EMAIL" \
-                        --admin-password "$PROD_ADMIN_PASSWORD" > "poster-out/upload-$FORMAT-p$PAGE.json"; then
+                        --object-path "$DATE/$OBJECT_NAME.png" > "poster-out/upload-$FORMAT-p$PAGE.json"; then
                       echo "Upload FAILED for $FORMAT page $PAGE:"
                       cat "poster-out/upload-$FORMAT-p$PAGE.json"
                       FAILED="$FAILED $FORMAT-p$PAGE"
@@ -493,11 +481,7 @@ jobs:
               fi
               if ! node scripts/daily-content/poster/upload-poster.mjs \
                   --file "$PNG" \
-                  --object-path "$OBJECT_PATH" \
-                  --supabase-url "$PROD_URL" \
-                  --anon-key "$PROD_ANON_KEY" \
-                  --admin-email "$PROD_ADMIN_EMAIL" \
-                  --admin-password "$PROD_ADMIN_PASSWORD" > "poster-out/upload-$FORMAT.json"; then
+                  --object-path "$OBJECT_PATH" > "poster-out/upload-$FORMAT.json"; then
                 echo "Upload FAILED for $FORMAT:"
                 cat "poster-out/upload-$FORMAT.json"
                 FAILED="$FAILED $FORMAT"
@@ -512,10 +496,11 @@ jobs:
             if [ "$COMPARE" != "true" ]; then
               echo "Recording poster failure on the publication row."
               REASON="render_or_upload_failed:${FAILED# }"
-              RESP=$(curl -s --max-time 60 -w '\n%{http_code}' -X POST "$PROD_URL/functions/v1/daily-content" \
+              FAILURE_BODY=$(REASON="$REASON" DATE="$DATE" python3 -c 'import json,os; print(json.dumps({"action":"set_poster","kolkata_date":os.environ["DATE"],"poster_qc_status":"failed","poster_error":os.environ["REASON"]}))')
+              RESP=$(curl -sS --max-time 60 -w '\n%{http_code}' -X POST "$PROD_URL/functions/v1/daily-content" \
                 -H 'Content-Type: application/json' \
                 -H "Authorization: Bearer $PROD_CRON_SECRET" \
-                -d "{\"action\":\"set_poster\",\"kolkata_date\":\"$DATE\",\"poster_qc_status\":\"failed\",\"poster_error\":\"$REASON\"}")
+                -d "$FAILURE_BODY")
               echo "$RESP" | head -c 2000
               echo ""
             else
@@ -528,16 +513,19 @@ jobs:
           echo "poster_failed=false" >> "$GITHUB_OUTPUT"
 
       - name: Finalize asset via set_poster
+        id: finalize
         if: steps.precheck.outputs.precheck_skip != 'true' && inputs.compare != true
         env:
           DATE: ${{ steps.precheck.outputs.kolkata_date }}
           FORMATS: ${{ inputs.formats }}
+          PROD_CRON_SECRET: ${{ secrets.PROD_CRON_SECRET }}
         run: |
           set -euo pipefail
           python3 - <<'PYEOF'
           import glob, json, os, re
           date = os.environ["DATE"]
           formats = [f.strip() for f in os.environ["FORMATS"].split(",") if f.strip()]
+          page_count = 1
           urls, checksums, scene = {}, {}, None
           probe_path = "poster-out/render-portrait-p1.json"
           if os.path.exists(probe_path):
@@ -591,6 +579,9 @@ jobs:
                   urls[fmt] = u["publicUrl"]
                   checksums[fmt] = u["checksum"]
           assert "portrait" in urls, "portrait (primary) is required"
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write("expected_formats=" + ",".join(formats) + "\n")
+              out.write("expected_page_count=" + str(page_count) + "\n")
           body = {
               "action": "set_poster",
               "kolkata_date": date,
@@ -629,6 +620,11 @@ jobs:
         env:
           DATE: ${{ steps.precheck.outputs.kolkata_date }}
           EXPECTED_ROW_STATUS: ${{ steps.precheck.outputs.row_status }}
+          EXPECTED_FORMATS: ${{ steps.finalize.outputs.expected_formats }}
+          EXPECTED_PAGE_COUNT: ${{ steps.finalize.outputs.expected_page_count }}
+          PROD_ANON_KEY: ${{ secrets.PROD_ANON_KEY }}
+          PROD_ADMIN_EMAIL: ${{ secrets.PROD_ADMIN_EMAIL }}
+          PROD_ADMIN_PASSWORD: ${{ secrets.PROD_ADMIN_PASSWORD }}
         run: |
           set -euo pipefail
           # Planned rows are admin-only under the existing RLS policy.
@@ -650,18 +646,8 @@ jobs:
           # refuses a row whose poster is not QC-passed and dedupes
           # an already-published row. The first push goes out WITH
           # the poster image.
-          # Concurrency guard: never dispatch while a publish run is
-          # already queued/running — publishPlanned dedupes, but a
-          # second dispatch is pure waste.
-          ACTIVE=$(gh api "repos/abedinmolla2025/noorapp/actions/workflows/phase-e-publish-production.yml/runs?per_page=5" | python3 -c "
-          import json, sys
-          runs = json.load(sys.stdin).get('workflow_runs') or []
-          print(sum(1 for r in runs if r.get('status') in ('queued', 'in_progress')))
-          ")
-          if [ "$ACTIVE" != "0" ]; then
-            echo "A publish run is already active ($ACTIVE) — skipping this dispatch (the in-flight run owns the publish)."
-            exit 0
-          fi
+          # Per-date concurrency in the publish workflow serializes the
+          # dispatch target without suppressing a legitimate recovery run.
           gh api --method POST \
             /repos/abedinmolla2025/noorapp/actions/workflows/phase-e-publish-production.yml/dispatches \
             -f ref='main' \

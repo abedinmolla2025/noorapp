@@ -1223,6 +1223,9 @@ async function handleSetPoster(svc: Svc, body: Record<string, unknown>): Promise
   const storagePath = body.poster_storage_path;
   const checksum = body.poster_checksum;
   const checksums = body.poster_checksums;
+  if ((posterUrls === undefined) !== (checksums === undefined)) {
+    return jsonResponse({ ok: false, error: "poster_urls and poster_checksums must be supplied together" }, 400);
+  }
   if (qcStatus === "passed") {
     if (!isValidPosterUrl(posterUrl, kolkataDate)) {
       return jsonResponse({ ok: false, error: "poster_url must be a daily-content-posters portrait page-1 URL for this date" }, 400);
@@ -1275,8 +1278,8 @@ async function handleSetPoster(svc: Svc, body: Record<string, unknown>): Promise
       }
     }
   } else {
-    if (posterUrl !== undefined || posterUrls !== undefined) {
-      return jsonResponse({ ok: false, error: "a failed attempt must not carry a poster URL" }, 400);
+    if (posterUrl !== undefined || posterUrls !== undefined || checksums !== undefined) {
+      return jsonResponse({ ok: false, error: "a failed attempt must not carry poster URLs or checksums" }, 400);
     }
     if (typeof posterError !== "string" || posterError.length === 0 || posterError.length > 500) {
       return jsonResponse({ ok: false, error: "poster_error must be a non-empty string (max 500 chars)" }, 400);
@@ -1297,6 +1300,9 @@ async function handleSetPoster(svc: Svc, body: Record<string, unknown>): Promise
   // Idempotency: a passed poster is never overwritten without force.
   if (!force && pub.poster_qc_status === "passed" && pub.poster_url) {
     return jsonResponse({ ok: true, deduped: true, kolkata_date: kolkataDate, poster_qc_status: "passed" });
+  }
+  if (qcStatus === "failed" && isQuarantined(pub.poster_error)) {
+    return jsonResponse({ ok: true, deduped: true, quarantined: true, kolkata_date: kolkataDate, poster_qc_status: "failed" });
   }
 
   const now = new Date().toISOString();
@@ -1338,12 +1344,23 @@ async function handleSetPoster(svc: Svc, body: Record<string, unknown>): Promise
         poster_error: storedError,
         poster_generated_at: now,
       };
-  const { data: updated, error: updateError } = await svc
+  let updateQuery = svc
     .from("daily_content_publications")
     .update(update as never)
     .eq("id", pub.id)
-    .in("status", ["planned", "published"])
-    .select("id");
+    .in("status", ["planned", "published"]);
+  // Compare-and-set the poster state observed above. A concurrent stale
+  // finalizer must not overwrite a newer pass, failure, or quarantine.
+  updateQuery = pub.poster_qc_status === null
+    ? updateQuery.is("poster_qc_status", null)
+    : updateQuery.eq("poster_qc_status", pub.poster_qc_status);
+  updateQuery = pub.poster_error === null
+    ? updateQuery.is("poster_error", null)
+    : updateQuery.eq("poster_error", pub.poster_error);
+  updateQuery = pub.poster_generated_at === null
+    ? updateQuery.is("poster_generated_at", null)
+    : updateQuery.eq("poster_generated_at", pub.poster_generated_at);
+  const { data: updated, error: updateError } = await updateQuery.select("id");
   if (updateError) return jsonResponse({ ok: false, error: "failed to update publication" }, 500);
   if (!((updated as unknown[] | null)?.length)) {
     return jsonResponse({ ok: false, error: "publication update affected 0 rows" }, 409);
