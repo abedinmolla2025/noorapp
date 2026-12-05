@@ -7,6 +7,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const dir = path.dirname(fileURLToPath(import.meta.url));
+const workflowGuards = await import(path.join(dir, "workflow-guards.mjs"));
 const elig = await import(path.join(dir, ".out/eligibility.js"));
 const sel = await import(path.join(dir, ".out/selection.js"));
 const cards = await import(path.join(dir, ".out/cards.js"));
@@ -73,6 +74,114 @@ t("next run before 00:30Z is same-day 00:30Z", () =>
   assert.equal(sel.nextDailyRunAt(new Date("2026-11-03T00:00:00Z")), "2026-11-03T00:30:00.000Z"));
 t("next run after 00:30Z is next-day 00:30Z", () =>
   assert.equal(sel.nextDailyRunAt(new Date("2026-11-03T01:00:00Z")), "2026-11-04T00:30:00.000Z"));
+
+// --- workflow input and business-outcome guards ---
+t("workflow date: empty input defaults to the supplied Kolkata date", () =>
+  assert.equal(workflowGuards.validateKolkataDate("", "2026-12-04"), "2026-12-04"));
+t("workflow date: valid leap day is accepted", () =>
+  assert.equal(workflowGuards.validateKolkataDate("2024-02-29", "2026-12-04"), "2024-02-29"));
+for (const invalidDate of [
+  "2025-02-29",
+  "2026-04-31",
+  "2026-13-01",
+  "2026-00-10",
+  "2026-2-04",
+  " 2026-12-04",
+  "2026-12-04 ",
+  "2026-12-04; echo unsafe",
+  "2026-12-04$(touch /tmp/daily-content-date-injection)",
+  "2026-12-04\n::set-output name=kolkata_date::unsafe",
+]) {
+  t(`workflow date: rejects invalid or shell-active input ${JSON.stringify(invalidDate)}`, () =>
+    assert.throws(() => workflowGuards.validateKolkataDate(invalidDate, "2026-12-04"), /real calendar date/));
+}
+
+t("RLS readback: planned row uses Admin JWT in Authorization and anon key only as apikey", async () => {
+  const calls = [];
+  const adminToken = "admin-jwt-test-only";
+  const row = {
+    kolkata_date: "2026-12-04",
+    status: "planned",
+    poster_asset_id: "poster:2026-12-04",
+    poster_storage_path: "daily-content-posters/2026-12-04/portrait.png",
+    poster_url: "https://storage.example.invalid/portrait.png",
+    poster_checksum: "sha256-test-only",
+    poster_qc_status: "passed",
+    poster_scene_id: "scene-test-only",
+    poster_generated_at: "2026-12-04T00:00:00.000Z",
+  };
+  const response = (body, status = 200) => ({ ok: status >= 200 && status < 300, status, json: async () => body });
+  const fetchMock = async (url, options = {}) => {
+    const parsed = new URL(url);
+    calls.push({ url: parsed, options });
+    if (parsed.pathname.endsWith("/auth/v1/token")) return response({ access_token: adminToken });
+    return response([row]);
+  };
+
+  const result = await workflowGuards.readFinalizedPublicationAsAdmin({
+    fetchImpl: fetchMock,
+    supabaseUrl: "https://supabase.example.invalid",
+    anonKey: "anon-test-only",
+    adminEmail: "admin@example.invalid",
+    adminPassword: "password-test-only",
+    date: "2026-12-04",
+    expectedStatus: "planned",
+  });
+
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].options.headers.apikey, "anon-test-only");
+  assert.equal(calls[1].options.headers.apikey, "anon-test-only");
+  assert.equal(calls[1].options.headers.Authorization, `Bearer ${adminToken}`);
+  assert.equal(calls[1].url.searchParams.get("kolkata_date"), "eq.2026-12-04");
+  assert.equal(result.status, "planned");
+  assert.equal(JSON.stringify(result).includes(adminToken), false, "the Admin JWT must not be returned or logged");
+});
+
+t("RLS readback: rejects a missing planned row and wrong expected status", () => {
+  assert.throws(
+    () => workflowGuards.verifyFinalizedPublicationRow([], { expectedDate: "2026-12-04", expectedStatus: "planned" }),
+    /exactly one publication row/,
+  );
+  assert.throws(
+    () => workflowGuards.verifyFinalizedPublicationRow([{ kolkata_date: "2026-12-04" }], { expectedDate: "2026-12-04", expectedStatus: "planned" }),
+    /status mismatch/,
+  );
+});
+
+for (const [failureCode, payload] of [
+  ["poster_hold", { ok: true, hold: "poster_hold" }],
+  ["schedule_miss", { ok: true, schedule: { status: "missed" }, alerts: [{ reason: "schedule_missed: no publication by 06:30 IST" }] }],
+  ["gate_hold", { ok: true, hold: "gate_hold" }],
+  ["publish_failed", { ok: true, hold: "publish_failed" }],
+]) {
+  t(`retry response: HTTP-200 business outcome ${failureCode} is classified as failure`, () => {
+    const result = workflowGuards.classifyRetryResponse(payload);
+    assert.equal(result.businessFailure, true);
+    assert.ok(result.failureCodes.includes(failureCode));
+  });
+  t(`publish response: HTTP-200 business outcome ${failureCode} is rejected`, () => {
+    const result = workflowGuards.classifyPublishResponse(payload);
+    assert.equal(result.success, false);
+    assert.ok(result.failureCodes.includes(failureCode));
+  });
+}
+
+t("retry response: recoverable poster_failed dispatches retry and remains visible as poster_hold", () => {
+  const result = workflowGuards.classifyRetryResponse({ ok: true, hold: "poster_failed" });
+  assert.equal(result.dispatchPoster, true);
+  assert.equal(result.businessFailure, true);
+  assert.ok(result.failureCodes.includes("poster_hold"));
+});
+t("retry response: paused, dry-run, pending, and deduped outcomes retain their normal semantics", () => {
+  assert.deepEqual(workflowGuards.classifyRetryResponse({ ok: false, reason: "paused" }), {
+    paused: true, dispatchPoster: false, businessFailure: false, failureCodes: [],
+  });
+  assert.equal(workflowGuards.classifyRetryResponse({ ok: true, dry_run: true }).businessFailure, false);
+  assert.deepEqual(workflowGuards.classifyRetryResponse({ ok: true, hold: "poster_pending" }), {
+    paused: false, dispatchPoster: true, businessFailure: false, failureCodes: [],
+  });
+  assert.equal(workflowGuards.classifyPublishResponse({ ok: true, deduped: true }).success, true);
+});
 
 // --- deterministic selection + no-repeat ---
 t("seeded shuffle is deterministic", () => {
