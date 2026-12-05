@@ -96,6 +96,16 @@ jobs:
           echo "Inputs validated; secret is present (value never shown)."
           echo "Target: production only (llicfiepatzgllmjhzbw)."
 
+      - name: Checkout code for response classification
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Setup Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
       - name: Daily-content retry tick (production)
         id: tick
         env:
@@ -119,32 +129,7 @@ jobs:
             exit 1
           fi
           [ "$CODE" = "200" ] || { echo "Unexpected HTTP status $CODE."; exit 1; }
-          echo "$BODY_OUT" | python3 -c "
-          import json, sys, os
-          d = json.load(sys.stdin)
-          out = open(os.environ['GITHUB_OUTPUT'], 'a')
-          def set_dispatch(v):
-              out.write('dispatch_poster=' + ('true' if v else 'false') + '\n')
-          if d.get('reason') == 'paused':
-              print('PAUSED: production settings enabled=false. Nothing retried.')
-              set_dispatch(False)
-          else:
-              print('Retry tick result:', json.dumps({k: d.get(k) for k in ('ok','kolkata_date','retry') if k in d}, ensure_ascii=False)[:2000])
-              if 'healed' in d:
-                  print('Heal:', json.dumps({k: d.get(k) for k in ('healed','hold','fallback','publication_id','channels','alert') if k in d}, ensure_ascii=False)[:2000])
-              print('RETRY TICK DONE: failed deliveries were re-attempted where due (bounded by backoff and max attempts).')
-              # Dispatch rule (mirrors the rehearsal heal-test workflow):
-              # the row needs a poster when the tick planned it
-              # (healed:'planned') or held it for a missing/failed
-              # poster (hold: poster_pending / poster_failed). No
-              # dispatch for healed:true, quarantined, gate_hold,
-              # no_valid_plan, publish_failed, already-published, or
-              # plain ticks — those either need review or need nothing.
-              dispatch = d.get('healed') == 'planned' or d.get('hold') in ('poster_pending', 'poster_failed')
-              if dispatch:
-                  print('DISPATCH: the row needs the poster workflow (healed:', d.get('healed'), '| hold:', d.get('hold'), ').')
-              set_dispatch(dispatch)
-          "
+          printf '%s' "$BODY_OUT" | node scripts/daily-content/workflow-guards.mjs classify-retry
           echo "Retry tick complete (production only)."
 
       - name: Dispatch poster workflow (when the heal says the row needs a poster)
@@ -181,3 +166,18 @@ jobs:
             -f inputs[compare]=false
           echo "Poster workflow dispatched (ref main, formats portrait,square, layout c)."
           echo "Watch that run: it renders, finalizes, and dispatches the publish workflow."
+
+      - name: Fail retry job on business failure after recovery dispatch
+        if: always() && steps.tick.outputs.business_failure == 'true'
+        env:
+          BUSINESS_FAILURE_CODES: ${{ steps.tick.outputs.business_failure_codes }}
+        run: |
+          set -euo pipefail
+          echo "::error title=Daily Content business failure::$BUSINESS_FAILURE_CODES"
+          {
+            echo "## Daily Content business failure"
+            echo "- Failure codes: $BUSINESS_FAILURE_CODES"
+            echo "- This run is marked failed even though the Edge Function returned HTTP 200."
+            echo "- Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit 1

@@ -194,12 +194,6 @@ jobs:
           echo "::add-mask::$PROD_ANON_KEY"
           echo "::add-mask::$PROD_ADMIN_PASSWORD"
           echo "::add-mask::$PROD_CRON_SECRET"
-          if [ -n "${{ inputs.kolkata_date }}" ]; then
-            case "${{ inputs.kolkata_date }}" in
-              ????-??-??) ;;
-              *) echo "kolkata_date must be YYYY-MM-DD."; exit 1 ;;
-            esac
-          fi
           echo "Inputs validated; secrets present (values never shown)."
           echo "Target: production only (llicfiepatzgllmjhzbw)."
 
@@ -211,6 +205,12 @@ jobs:
         with:
           node-version: '22'
           cache: npm
+
+      - name: Strictly validate Kolkata date
+        id: validate
+        env:
+          KOLKATA_DATE_INPUT: ${{ inputs.kolkata_date }}
+        run: node scripts/daily-content/workflow-guards.mjs validate-date
 
       - name: Install dependencies
         run: |
@@ -225,16 +225,13 @@ jobs:
       - name: Resolve date and pre-check publication
         id: precheck
         env:
+          DATE: ${{ steps.validate.outputs.kolkata_date }}
           COMPARE: ${{ inputs.compare }}
           FORCE: ${{ inputs.force }}
           LAYOUT: ${{ inputs.layout }}
         run: |
           set -euo pipefail
-          if [ -n "${{ inputs.kolkata_date }}" ]; then
-            DATE="${{ inputs.kolkata_date }}"
-          else
-            DATE=$(TZ=Asia/Kolkata date +%F)
-          fi
+          DATE="${DATE:?Validated Kolkata date is missing.}"
           if [ "$COMPARE" = "true" ] && [ "$LAYOUT" = "legacy" ]; then
             echo "compare=true requires a Bengali-first layout (a, b or c), not legacy."
             exit 1
@@ -274,12 +271,12 @@ jobs:
           import json, sys, os
           rows = json.load(sys.stdin)
           if not rows:
-              print('NO PUBLICATION for', '$DATE', '— nothing to poster. Exiting cleanly.')
+              print('NO PUBLICATION for', os.environ['DATE'], '— nothing to poster. Exiting cleanly.')
               sys.exit(3)
           r = rows[0]
           status = r.get('status')
           if status == 'failed':
-              print('Publication is failed for', '$DATE', '— nothing to poster. Exiting cleanly.')
+              print('Publication is failed for', os.environ['DATE'], '— nothing to poster. Exiting cleanly.')
               sys.exit(3)
           if status not in ('planned', 'published'):
               print('Publication status is', status, '— nothing to poster. Exiting cleanly.')
@@ -288,7 +285,7 @@ jobs:
               if os.environ.get('COMPARE') == 'true':
                   print('COMPARE mode: existing passed poster ignored — rendering a comparison copy.')
               else:
-                  print('POSTER ALREADY EXISTS (QC passed) for', '$DATE', '— idempotent skip. Exiting cleanly.')
+                  print('POSTER ALREADY EXISTS (QC passed) for', os.environ['DATE'], '— idempotent skip. Exiting cleanly.')
                   sys.exit(4)
           if r.get('poster_qc_status') == 'failed' and (r.get('poster_error') or '').startswith('quarantined:'):
               if os.environ.get('COMPARE') == 'true':
@@ -296,7 +293,7 @@ jobs:
               elif os.environ.get('FORCE') == 'true':
                   print('FORCE: quarantined row re-attempted by explicit input — rendering anyway.')
               else:
-                  print('QUARANTINED — needs review for', '$DATE', '— poster failed twice. No render. Exiting cleanly.')
+                  print('QUARANTINED — needs review for', os.environ['DATE'], '— poster failed twice. No render. Exiting cleanly.')
                   sys.exit(3)
           plan_mode = 'true' if status == 'planned' else 'false'
           with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
@@ -304,7 +301,7 @@ jobs:
               f.write('plan_mode=' + plan_mode + '\n')
           if status == 'planned':
               plan = {
-                  'kolkata_date': '$DATE',
+                  'kolkata_date': os.environ['DATE'],
                   'hadith_ref': r.get('hadith_ref'),
                   'hadith_source_line': r.get('hadith_source_line'),
                   'cards': r.get('cards') or [],
@@ -631,33 +628,13 @@ jobs:
         if: steps.precheck.outputs.precheck_skip != 'true' && inputs.compare != true
         env:
           DATE: ${{ steps.precheck.outputs.kolkata_date }}
+          EXPECTED_ROW_STATUS: ${{ steps.precheck.outputs.row_status }}
         run: |
           set -euo pipefail
-          # Unlike the rehearsal poster workflow, this workflow does
-          # NOT publish: the row stays planned until the publish
-          # workflow (dispatched below) calls publish_planned. So the
-          # assertion here is planned + QC-passed, not published.
-          curl -s --max-time 30 "$PROD_URL/rest/v1/daily_content_publications?kolkata_date=eq.$DATE&select=kolkata_date,status,poster_asset_id,poster_storage_path,poster_url,poster_urls,poster_checksum,poster_scene_id,poster_qc_status,poster_generated_at" \
-            -H "apikey: $PROD_ANON_KEY" -H "Authorization: Bearer $PROD_ANON_KEY" \
-            | python3 -c "
-          import json, sys
-          rows = json.load(sys.stdin)
-          assert rows, 'publication row missing after set_poster'
-          r = rows[0]
-          assert r.get('status') == 'planned', r
-          assert r.get('poster_qc_status') == 'passed', r
-          assert r.get('poster_url'), r
-          assert r.get('poster_checksum'), r
-          assert r.get('poster_asset_id') == 'poster:' + '$DATE', r
-          print('FINALIZED ASSET VERIFIED (row still planned — publish is the next workflow):')
-          print(' asset_id:', r['poster_asset_id'])
-          print(' storage_path:', r['poster_storage_path'])
-          print(' poster_url:', r['poster_url'])
-          print(' checksum:', r['poster_checksum'])
-          print(' scene:', r['poster_scene_id'])
-          print(' qc_status:', r['poster_qc_status'])
-          print(' generated_at:', r['poster_generated_at'])
-          "
+          # Planned rows are admin-only under the existing RLS policy.
+          # The helper signs in as the existing Admin and uses that short-lived
+          # JWT only in memory for Authorization; public RLS remains unchanged.
+          node scripts/daily-content/workflow-guards.mjs read-planned-row
 
       - name: Dispatch publish workflow
         if: steps.precheck.outputs.precheck_skip != 'true' && inputs.compare != true

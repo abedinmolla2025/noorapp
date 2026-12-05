@@ -84,10 +84,24 @@ jobs:
       PROD_ANON_KEY: ${{ secrets.PROD_ANON_KEY }}
       PROD_CRON_SECRET: ${{ secrets.PROD_CRON_SECRET }}
     steps:
+      - name: Checkout workflow guard helper
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Setup Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
       - name: Validate inputs and secrets
+        id: validate
+        env:
+          CONFIRM: ${{ inputs.confirm }}
+          KOLKATA_DATE_INPUT: ${{ inputs.kolkata_date }}
         run: |
           set -euo pipefail
-          if [ "${{ inputs.confirm }}" != "true" ]; then
+          if [ "$CONFIRM" != "true" ]; then
             echo "confirm must be true for a manual run; aborting."
             exit 1
           fi
@@ -96,33 +110,25 @@ jobs:
           done
           echo "::add-mask::$PROD_ANON_KEY"
           echo "::add-mask::$PROD_CRON_SECRET"
-          if [ -n "${{ inputs.kolkata_date }}" ]; then
-            case "${{ inputs.kolkata_date }}" in
-              ????-??-??) ;;
-              *) echo "kolkata_date must be YYYY-MM-DD."; exit 1 ;;
-            esac
-          fi
+          node scripts/daily-content/workflow-guards.mjs validate-date
           echo "Inputs validated; secrets present (values never shown)."
           echo "Target: production only (llicfiepatzgllmjhzbw)."
 
       - name: Publish the planned row (split flow, step 3)
         id: publish
         env:
-          DATE: ${{ inputs.kolkata_date }}
+          DATE: ${{ steps.validate.outputs.kolkata_date }}
         run: |
           set -euo pipefail
+          DATE="${DATE:?Validated Kolkata date is missing.}"
           # A backfill date (DATE != today) never publishes: the
           # function always acts on today's row, so publishing here
           # would target the wrong day. A past-date row must already
           # be published.
-          if [ -n "$DATE" ]; then
-            TODAY=$(TZ=Asia/Kolkata date +%F)
-            if [ "$DATE" != "$TODAY" ]; then
-              echo "DATE ($DATE) is not today ($TODAY) — publish step skipped; the row must already be published."
-              exit 0
-            fi
-          else
-            DATE=$(TZ=Asia/Kolkata date +%F)
+          TODAY=$(TZ=Asia/Kolkata date +%F)
+          if [ "$DATE" != "$TODAY" ]; then
+            echo "DATE ($DATE) is not today ($TODAY) — publish step skipped; the row must already be published."
+            exit 0
           fi
           echo "kolkata_date=$DATE" >> "$GITHUB_OUTPUT"
           # Bounded retry (3 attempts, 20 s apart) for TRANSIENT
@@ -144,6 +150,10 @@ jobs:
             echo "$BODY_OUT" | head -c 8000
             echo ""
             if [ "$CODE" = "200" ]; then
+              if ! printf '%s' "$BODY_OUT" | node scripts/daily-content/workflow-guards.mjs assert-publish; then
+                echo "HTTP 200 did not represent business success; publish verification failed closed."
+                exit 1
+              fi
               echo "$BODY_OUT" | python3 -c "
           import json, sys
           d = json.load(sys.stdin)
