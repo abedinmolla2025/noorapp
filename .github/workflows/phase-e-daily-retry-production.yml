@@ -80,21 +80,30 @@ permissions:
 jobs:
   retry-tick:
     runs-on: ubuntu-latest
+    concurrency:
+      group: daily-content-retry-production
+      cancel-in-progress: false
     env:
       PROD_URL: https://llicfiepatzgllmjhzbw.supabase.co
     steps:
-      - name: Validate inputs and secret
+      - name: Validate inputs
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.confirm }}" != "true" ]; then
             echo "confirm must be true for a manual run; aborting."
             exit 1
           fi
-          if [ -z "${{ secrets.PROD_CRON_SECRET }}" ]; then
-            echo "PROD_CRON_SECRET is not set as a repository secret."
-            exit 1
-          fi
-          echo "Inputs validated; secret is present (value never shown)."
+          echo "Inputs validated."
           echo "Target: production only (llicfiepatzgllmjhzbw)."
+
+      - name: Checkout code for response classification
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Setup Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
 
       - name: Daily-content retry tick (production)
         id: tick
@@ -102,12 +111,21 @@ jobs:
           PROD_CRON_SECRET: ${{ secrets.PROD_CRON_SECRET }}
         run: |
           set -euo pipefail
+          if [ -z "$PROD_CRON_SECRET" ]; then
+            echo "PROD_CRON_SECRET is not set as a repository secret."
+            exit 1
+          fi
           echo "::add-mask::$PROD_CRON_SECRET"
           echo "Retry + heal tick. Re-attempts failed deliveries; heals only through the split flow (plan-only / publish-with-poster / hold / text-only fallback for quarantined rows when text_only_fallback is on)."
-          RESP=$(curl -s --max-time 90 -w '\n%{http_code}' -X POST "$PROD_URL/functions/v1/daily-content" \
+          source scripts/daily-content/curl-retry.sh
+          if ! daily_content_curl_with_retries 3 10 90 -X POST "$PROD_URL/functions/v1/daily-content" \
             -H 'Content-Type: application/json' \
             -H "Authorization: Bearer $PROD_CRON_SECRET" \
-            -d '{"retry_only": true, "heal": true}')
+            -d '{"retry_only": true, "heal": true}'; then
+            echo "Retry tick transport failed after 3 bounded attempts."
+            exit 1
+          fi
+          RESP="$DAILY_CONTENT_CURL_RESPONSE"
           CODE="${RESP##*$'\n'}"
           BODY_OUT="${RESP%$'\n'*}"
           echo "HTTP status: $CODE"
@@ -119,32 +137,7 @@ jobs:
             exit 1
           fi
           [ "$CODE" = "200" ] || { echo "Unexpected HTTP status $CODE."; exit 1; }
-          echo "$BODY_OUT" | python3 -c "
-          import json, sys, os
-          d = json.load(sys.stdin)
-          out = open(os.environ['GITHUB_OUTPUT'], 'a')
-          def set_dispatch(v):
-              out.write('dispatch_poster=' + ('true' if v else 'false') + '\n')
-          if d.get('reason') == 'paused':
-              print('PAUSED: production settings enabled=false. Nothing retried.')
-              set_dispatch(False)
-          else:
-              print('Retry tick result:', json.dumps({k: d.get(k) for k in ('ok','kolkata_date','retry') if k in d}, ensure_ascii=False)[:2000])
-              if 'healed' in d:
-                  print('Heal:', json.dumps({k: d.get(k) for k in ('healed','hold','fallback','publication_id','channels','alert') if k in d}, ensure_ascii=False)[:2000])
-              print('RETRY TICK DONE: failed deliveries were re-attempted where due (bounded by backoff and max attempts).')
-              # Dispatch rule (mirrors the rehearsal heal-test workflow):
-              # the row needs a poster when the tick planned it
-              # (healed:'planned') or held it for a missing/failed
-              # poster (hold: poster_pending / poster_failed). No
-              # dispatch for healed:true, quarantined, gate_hold,
-              # no_valid_plan, publish_failed, already-published, or
-              # plain ticks — those either need review or need nothing.
-              dispatch = d.get('healed') == 'planned' or d.get('hold') in ('poster_pending', 'poster_failed')
-              if dispatch:
-                  print('DISPATCH: the row needs the poster workflow (healed:', d.get('healed'), '| hold:', d.get('hold'), ').')
-              set_dispatch(dispatch)
-          "
+          printf '%s' "$BODY_OUT" | node scripts/daily-content/workflow-guards.mjs classify-retry
           echo "Retry tick complete (production only)."
 
       - name: Dispatch poster workflow (when the heal says the row needs a poster)
@@ -159,19 +152,9 @@ jobs:
           # dispatches the publish workflow. No dispatch for
           # quarantined, gate_hold, no_valid_plan, publish_failed,
           # already-published, healed:true, or paused rows.
-          # Concurrency guard: never dispatch while a poster run is
-          # already queued/running — a render takes ~10 minutes and
-          # ticks fire every 15, so an in-flight render is the normal
-          # case, not an edge case.
-          ACTIVE=$(gh api "repos/abedinmolla2025/noorapp/actions/workflows/phase-e-poster-generate-production.yml/runs?per_page=5" | python3 -c "
-          import json, sys
-          runs = json.load(sys.stdin).get('workflow_runs') or []
-          print(sum(1 for r in runs if r.get('status') in ('queued', 'in_progress')))
-          ")
-          if [ "$ACTIVE" != "0" ]; then
-            echo "A poster run is already active ($ACTIVE) — skipping this dispatch (the in-flight run owns the render)."
-            exit 0
-          fi
+          # The poster workflow serializes runs by Kolkata date. Always
+          # issue a recovery dispatch here; a global active-run check can
+          # suppress today's legitimate recovery because another date ran.
           gh api --method POST \
             /repos/abedinmolla2025/noorapp/actions/workflows/phase-e-poster-generate-production.yml/dispatches \
             -f ref='main' \
@@ -181,3 +164,18 @@ jobs:
             -f inputs[compare]=false
           echo "Poster workflow dispatched (ref main, formats portrait,square, layout c)."
           echo "Watch that run: it renders, finalizes, and dispatches the publish workflow."
+
+      - name: Fail retry job on business failure after recovery dispatch
+        if: always() && steps.tick.outputs.business_failure == 'true'
+        env:
+          BUSINESS_FAILURE_CODES: ${{ steps.tick.outputs.business_failure_codes }}
+        run: |
+          set -euo pipefail
+          echo "::error title=Daily Content business failure::$BUSINESS_FAILURE_CODES"
+          {
+            echo "## Daily Content business failure"
+            echo "- Failure codes: $BUSINESS_FAILURE_CODES"
+            echo "- This run is marked failed even though the Edge Function returned HTTP 200."
+            echo "- Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit 1

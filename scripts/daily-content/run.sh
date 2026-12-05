@@ -45,6 +45,8 @@ node scripts/daily-content/build-fixture.mjs
 echo "== adaptive long-hadith poster tests =="
 node scripts/daily-content/adaptive-poster-tests.mjs
 echo "== unit tests =="
+echo "== bounded curl transport retry tests =="
+bash scripts/daily-content/curl-retry-tests.sh
 node scripts/daily-content/tests.mjs
 echo "== visual intelligence integration tests =="
 node scripts/daily-content/visual-integration-tests.mjs

@@ -3,10 +3,13 @@
 // "ARABIC-TEST" verify filtering/selection/clamping logic. They are never
 // real hadith text, never rendered as content, never published.
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const dir = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(dir, "../..");
+const workflowGuards = await import(path.join(dir, "workflow-guards.mjs"));
 const elig = await import(path.join(dir, ".out/eligibility.js"));
 const sel = await import(path.join(dir, ".out/selection.js"));
 const cards = await import(path.join(dir, ".out/cards.js"));
@@ -73,6 +76,193 @@ t("next run before 00:30Z is same-day 00:30Z", () =>
   assert.equal(sel.nextDailyRunAt(new Date("2026-11-03T00:00:00Z")), "2026-11-03T00:30:00.000Z"));
 t("next run after 00:30Z is next-day 00:30Z", () =>
   assert.equal(sel.nextDailyRunAt(new Date("2026-11-03T01:00:00Z")), "2026-11-04T00:30:00.000Z"));
+
+// --- workflow input and business-outcome guards ---
+t("workflow date: empty input defaults to the supplied Kolkata date", () =>
+  assert.equal(workflowGuards.validateKolkataDate("", "2026-12-04"), "2026-12-04"));
+t("workflow date: valid leap day is accepted", () =>
+  assert.equal(workflowGuards.validateKolkataDate("2024-02-29", "2026-12-04"), "2024-02-29"));
+for (const invalidDate of [
+  "2025-02-29",
+  "2026-04-31",
+  "2026-13-01",
+  "2026-00-10",
+  "2026-2-04",
+  " 2026-12-04",
+  "2026-12-04 ",
+  "2026-12-04; echo unsafe",
+  "2026-12-04$(touch /tmp/daily-content-date-injection)",
+  "2026-12-04\n::set-output name=kolkata_date::unsafe",
+]) {
+  t(`workflow date: rejects invalid or shell-active input ${JSON.stringify(invalidDate)}`, () =>
+    assert.throws(() => workflowGuards.validateKolkataDate(invalidDate, "2026-12-04"), /real calendar date/));
+}
+
+t("RLS readback: planned row uses Admin JWT in Authorization and anon key only as apikey", async () => {
+  const calls = [];
+  const adminToken = "admin-jwt-test-only";
+  const row = {
+    kolkata_date: "2026-12-04",
+    status: "planned",
+    poster_asset_id: "poster:2026-12-04",
+    poster_storage_path: "daily-content-posters/2026-12-04/portrait.png",
+    poster_url: "https://storage.example.invalid/portrait.png",
+    poster_checksum: "a".repeat(64),
+    poster_urls: {
+      portrait: "https://storage.example.invalid/portrait.png",
+      square: "https://storage.example.invalid/square.png",
+    },
+    poster_checksums: { portrait: "a".repeat(64), square: "b".repeat(64) },
+    poster_qc_status: "passed",
+    poster_scene_id: "scene-test-only",
+    poster_generated_at: "2026-12-04T00:00:00.000Z",
+  };
+  const response = (body, status = 200) => ({ ok: status >= 200 && status < 300, status, json: async () => body });
+  const fetchMock = async (url, options = {}) => {
+    const parsed = new URL(url);
+    calls.push({ url: parsed, options });
+    if (parsed.pathname.endsWith("/auth/v1/token")) return response({ access_token: adminToken, expires_in: 600 });
+    return response([row]);
+  };
+
+  const result = await workflowGuards.readFinalizedPublicationAsAdmin({
+    fetchImpl: fetchMock,
+    supabaseUrl: "https://supabase.example.invalid",
+    anonKey: "anon-test-only",
+    adminEmail: "admin@example.invalid",
+    adminPassword: "password-test-only",
+    date: "2026-12-04",
+    expectedStatus: "planned",
+  });
+
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].options.headers.apikey, "anon-test-only");
+  assert.equal(calls[1].options.headers.apikey, "anon-test-only");
+  assert.equal(calls[1].options.headers.Authorization, `Bearer ${adminToken}`);
+  assert.equal(calls[1].url.searchParams.get("kolkata_date"), "eq.2026-12-04");
+  assert.match(calls[1].url.searchParams.get("select"), /poster_urls,poster_checksum,poster_checksums/);
+  assert.equal(result.status, "planned");
+  assert.equal(JSON.stringify(result).includes(adminToken), false, "the Admin JWT must not be returned or logged");
+});
+
+t("RLS readback: rejects an Admin token with missing or excessive expiry", async () => {
+  for (const expires_in of [undefined, 901]) {
+    const fetchMock = async (url) => new URL(url).pathname.endsWith("/auth/v1/token")
+      ? { ok: true, status: 200, json: async () => ({ access_token: "token-never-logged", expires_in }) }
+      : { ok: true, status: 200, json: async () => [] };
+    await assert.rejects(() => workflowGuards.readPublicationRowAsAdmin({
+      fetchImpl: fetchMock,
+      supabaseUrl: "https://supabase.example.invalid",
+      anonKey: "anon-test-only",
+      adminEmail: "admin@example.invalid",
+      adminPassword: "password-test-only",
+      date: "2026-12-04",
+    }), /expiry.*15-minute limit/);
+  }
+});
+
+t("RLS readback: rejects missing, asymmetric, and incomplete poster page maps", () => {
+  const row = {
+    kolkata_date: "2026-12-04", status: "planned", poster_qc_status: "passed",
+    poster_url: "https://storage.example.invalid/portrait.png", poster_checksum: "a".repeat(64),
+    poster_asset_id: "poster:2026-12-04", poster_storage_path: "daily-content-posters/2026-12-04/portrait.png",
+    poster_urls: { portrait: "https://storage.example.invalid/portrait.png", "portrait-p2": "https://storage.example.invalid/portrait-p2.png" },
+    poster_checksums: { portrait: "a".repeat(64) },
+  };
+  assert.throws(() => workflowGuards.verifyFinalizedPublicationRow([{ ...row, poster_urls: null }], {
+    expectedDate: "2026-12-04", expectedPageCount: 2, expectedFormats: ["portrait"],
+  }), /maps are missing or invalid/);
+  assert.throws(() => workflowGuards.verifyFinalizedPublicationRow([row], {
+    expectedDate: "2026-12-04", expectedPageCount: 2, expectedFormats: ["portrait"],
+  }), /asymmetric, incomplete/);
+  assert.throws(() => workflowGuards.verifyFinalizedPublicationRow([{ ...row, poster_checksums: { ...row.poster_checksums, "portrait-p2": "b".repeat(64) } }], {
+    expectedDate: "2026-12-04", expectedPageCount: 1, expectedFormats: ["portrait"],
+  }), /asymmetric, incomplete/);
+});
+
+t("RLS readback: rejects a missing planned row and wrong expected status", () => {
+  assert.throws(
+    () => workflowGuards.verifyFinalizedPublicationRow([], { expectedDate: "2026-12-04", expectedStatus: "planned" }),
+    /exactly one publication row/,
+  );
+  assert.throws(
+    () => workflowGuards.verifyFinalizedPublicationRow([{ kolkata_date: "2026-12-04" }], { expectedDate: "2026-12-04", expectedStatus: "planned" }),
+    /status mismatch/,
+  );
+});
+
+t("workflow contracts: Admin credentials are not uploader argv or job-wide environment", () => {
+  const uploader = readFileSync(path.join(dir, "poster/upload-poster.mjs"), "utf8");
+  assert.match(uploader, /process\.env\.PROD_ADMIN_PASSWORD/);
+  assert.doesNotMatch(uploader, /arg\(["']--admin-password/);
+  for (const filename of [
+    ".github/workflows/phase-e-poster-generate-production.yml",
+    ".github/workflows/phase-e-poster-generate-rehearsal.yml",
+    ".github/workflows/phase-e-publish-production.yml",
+    ".github/workflows/phase-e-daily-retry-production.yml",
+  ]) {
+    const workflow = readFileSync(path.join(repoRoot, filename), "utf8");
+    assert.doesNotMatch(workflow, /--admin-password|--admin-email|--anon-key|--supabase-url/);
+    const jobName = filename.includes("phase-e-poster-generate-production") ? "generate-poster"
+      : filename.includes("phase-e-poster-generate-rehearsal") ? "generate-poster"
+        : filename.includes("phase-e-publish-production") ? "publish" : "retry-tick";
+    const jobBlock = new RegExp(`^  ${jobName}:\\n([\\s\\S]*?)(?=^    steps:)`, "m").exec(workflow)?.[1] ?? "";
+    assert.doesNotMatch(jobBlock, /\$\{\{\s*secrets\./, `${filename} must not expose secrets job-wide`);
+  }
+});
+
+t("workflow contracts: concurrency, bounded transport retry, safe failure JSON, and poster readback are wired", () => {
+  const poster = readFileSync(path.join(repoRoot, ".github/workflows/phase-e-poster-generate-production.yml"), "utf8");
+  const publish = readFileSync(path.join(repoRoot, ".github/workflows/phase-e-publish-production.yml"), "utf8");
+  const retry = readFileSync(path.join(repoRoot, ".github/workflows/phase-e-daily-retry-production.yml"), "utf8");
+  assert.match(poster, /group: daily-content-poster-/);
+  assert.match(poster, /EXPECTED_FORMATS: \$\{\{ steps\.finalize\.outputs\.expected_formats \}\}/);
+  assert.match(poster, /EXPECTED_PAGE_COUNT: \$\{\{ steps\.finalize\.outputs\.expected_page_count \}\}/);
+  assert.ok(poster.indexOf("name: Verify finalized asset on the planned row") < poster.indexOf("name: Dispatch publish workflow"));
+  assert.match(poster, /json\.dumps\(\{\"action\":\"set_poster\"/);
+  assert.match(publish, /group: daily-content-publish-/);
+  assert.match(publish, /source scripts\/daily-content\/curl-retry\.sh/);
+  assert.match(publish, /daily_content_curl_with_retries 2 5 60/);
+  assert.match(retry, /group: daily-content-retry-production/);
+  assert.match(retry, /daily_content_curl_with_retries 3 10 90/);
+  assert.match(retry, /cron: '\*\/15 \* \* \* \*'/);
+});
+
+for (const [failureCode, payload] of [
+  ["poster_hold", { ok: true, hold: "poster_hold" }],
+  ["schedule_miss", { ok: true, schedule: { status: "missed" }, alerts: [{ reason: "schedule_missed: no publication by 06:30 IST" }] }],
+  ["gate_hold", { ok: true, hold: "gate_hold" }],
+  ["publish_failed", { ok: true, hold: "publish_failed" }],
+]) {
+  t(`retry response: HTTP-200 business outcome ${failureCode} is classified as failure`, () => {
+    const result = workflowGuards.classifyRetryResponse(payload);
+    assert.equal(result.businessFailure, true);
+    assert.ok(result.failureCodes.includes(failureCode));
+  });
+  t(`publish response: HTTP-200 business outcome ${failureCode} is rejected`, () => {
+    const result = workflowGuards.classifyPublishResponse(payload);
+    assert.equal(result.success, false);
+    assert.ok(result.failureCodes.includes(failureCode));
+  });
+}
+
+t("retry response: recoverable poster_failed dispatches retry and remains visible as poster_hold", () => {
+  const result = workflowGuards.classifyRetryResponse({ ok: true, hold: "poster_failed" });
+  assert.equal(result.dispatchPoster, true);
+  assert.equal(result.businessFailure, true);
+  assert.ok(result.failureCodes.includes("poster_hold"));
+});
+t("retry response: paused, dry-run, pending, and deduped outcomes retain their normal semantics", () => {
+  assert.deepEqual(workflowGuards.classifyRetryResponse({ ok: false, reason: "paused" }), {
+    paused: true, dispatchPoster: false, businessFailure: false, failureCodes: [],
+  });
+  assert.equal(workflowGuards.classifyRetryResponse({ ok: true, dry_run: true }).businessFailure, false);
+  assert.equal(workflowGuards.classifyRetryResponse({ ok: true, dry_run: true, healed: "planned" }).dispatchPoster, false);
+  assert.deepEqual(workflowGuards.classifyRetryResponse({ ok: true, hold: "poster_pending" }), {
+    paused: false, dispatchPoster: true, businessFailure: false, failureCodes: [],
+  });
+  assert.equal(workflowGuards.classifyPublishResponse({ ok: true, deduped: true }).success, true);
+});
 
 // --- deterministic selection + no-repeat ---
 t("seeded shuffle is deterministic", () => {
@@ -270,9 +460,10 @@ t("planDay card cycle does not wrap on a partial pool", () => {
 // --- H1: endpoint forwards retry_only to the edge (real endpoint file) ---
 const endpoint = await import(path.join(dir, ".out/daily-content-run.js"));
 let capturedFetch = null;
+let downstreamResponse = { ok: true, status: 200, json: async () => ({ ok: true }) };
 globalThis.fetch = async (url, init) => {
   capturedFetch = { url, body: JSON.parse(init.body) };
-  return { ok: true, status: 200 };
+  return downstreamResponse;
 };
 const endpointReq = (url, auth = "Bearer test-secret") => ({
   url,
@@ -299,6 +490,42 @@ t("endpoint forwards a normal run without retry_only", async () => {
   assert.equal(capturedFetch.body.retry_only, false);
   assert.equal(capturedFetch.body.dry_run, false);
   assert.equal((await res.json()).retry_only, false);
+});
+
+t("endpoint relays downstream non-2xx as an HTTP failure", async () => {
+  process.env.DAILY_CONTENT_CRON_SECRET = "test-secret";
+  downstreamResponse = { ok: false, status: 503, json: async () => ({ ok: false }) };
+  try {
+    const res = await endpoint.default(endpointReq("http://localhost/api/daily-content-run"));
+    assert.equal(res.status, 503);
+    assert.deepEqual(await res.json(), { ok: false, status: 503, dry_run: false, retry_only: false });
+  } finally {
+    downstreamResponse = { ok: true, status: 200, json: async () => ({ ok: true }) };
+  }
+});
+
+t("endpoint fails closed when Edge returns HTTP 200 with ok:false", async () => {
+  process.env.DAILY_CONTENT_CRON_SECRET = "test-secret";
+  downstreamResponse = { ok: true, status: 200, json: async () => ({ ok: false, reason: "gate_hold" }) };
+  try {
+    const res = await endpoint.default(endpointReq("http://localhost/api/daily-content-run"));
+    assert.equal(res.status, 502);
+    assert.deepEqual(await res.json(), { ok: false, status: 200, dry_run: false, retry_only: false });
+  } finally {
+    downstreamResponse = { ok: true, status: 200, json: async () => ({ ok: true }) };
+  }
+});
+
+t("endpoint fails closed when HTTP-200 Edge body is not valid JSON", async () => {
+  process.env.DAILY_CONTENT_CRON_SECRET = "test-secret";
+  downstreamResponse = { ok: true, status: 200, json: async () => { throw new Error("invalid JSON"); } };
+  try {
+    const res = await endpoint.default(endpointReq("http://localhost/api/daily-content-run"));
+    assert.equal(res.status, 502);
+    assert.equal((await res.json()).ok, false);
+  } finally {
+    downstreamResponse = { ok: true, status: 200, json: async () => ({ ok: true }) };
+  }
 });
 
 t("endpoint forwards dry_run=1 without retry_only", async () => {
@@ -1438,6 +1665,31 @@ t("gate V4: claim word that is the live source's own wording -> pass, noted", ()
   assert.equal(v.decision, "publish");
   assert.match(gateResult(v, "fabricated_claims_detection").detail, /source.s own wording/);
 });
+
+t("gate V4: push claim cannot borrow wording from an unrelated card source", () => {
+  const input = gateInput({
+    cards: [
+      { kind: "hadith", recordRef: "hadith:h1", arabic: "ARABIC-TEST", bengali: "BENGALI-TEST", sourceLine: "Sahih al-Bukhari, Hadith 1" },
+      { kind: "dua", recordRef: "content:s1", arabic: "ARABIC-s1", bengali: "BENGALI-s1 সওয়াব", sourceLine: "REF-s1" },
+    ],
+    liveDuas: { s1: { slug: "s1", title: "TITLE-s1", content: "BENGALI-s1 সওয়াব", content_arabic: "ARABIC-s1", metadata: { reference: "REF-s1", source_type: "Dua" }, status: "published", content_type: "dua" } },
+    push: { title: "TITLE", body: "BODY সওয়াব" },
+  });
+  const result = gate.evalFabricatedClaimsDetection(input);
+  assert.equal(result.pass, false);
+  assert.match(result.detail, /push body/);
+  assert.match(result.detail, /corresponding live source text/);
+});
+
+t("gate V4: push claim present in the hadith source passes", () => {
+  const bn = "BENGALI-TEST সওয়াব";
+  const result = gate.evalFabricatedClaimsDetection(gateInput({
+    cards: [{ kind: "hadith", recordRef: "hadith:h1", arabic: "ARABIC-TEST", bengali: bn, sourceLine: "Sahih al-Bukhari, Hadith 1" }],
+    liveHadith: { id: "h1", book_key: "bukhari", chapter_id: 1, hadith_number: 1, arabic: "ARABIC-TEST", bengali: bn, english: null },
+    push: { title: "TITLE", body: `BODY ${bn}` },
+  }));
+  assert.equal(result.pass, true);
+});
 t("gate V5: scene from another topic -> fail (V5 only)", () => {
   const v = gate.evaluateAutonomousGate(gateInput({ poster: gatePoster({ sceneId: "courtyard-prayer" }) }));
   assert.equal(v.decision, "hold");
@@ -1506,6 +1758,98 @@ t("gate V8: bad checksum -> fail (V8 only)", () => {
   const v = gate.evaluateAutonomousGate(gateInput({ poster: gatePoster({ checksum: "xyz" }) }));
   assert.equal(v.decision, "hold");
   assert.deepEqual(v.failed, ["finalized_asset_integrity"]);
+});
+t("gate V8: adaptive page keys and canonical page URLs pass", () => {
+  const root = "http://stub/storage/v1/object/public/daily-content-posters/2026-11-17/";
+  const v = gate.evaluateAutonomousGate(gateInput({
+    poster: gatePoster({
+      urls: {
+        portrait: `${root}portrait.png`,
+        "portrait-p2": `${root}portrait-p2.png`,
+        "portrait-p3": `${root}portrait-p3.png`,
+        square: `${root}square.png`,
+        "square-p2": `${root}square-p2.png`,
+        "square-p3": `${root}square-p3.png`,
+      },
+      checksums: {
+        portrait: "a".repeat(64),
+        "portrait-p2": "b".repeat(64),
+        "portrait-p3": "e".repeat(64),
+        square: "c".repeat(64),
+        "square-p2": "d".repeat(64),
+        "square-p3": "f".repeat(64),
+      },
+    }),
+  }));
+  assert.equal(v.decision, "publish");
+  assert.equal(gateResult(v, "finalized_asset_integrity").pass, true);
+});
+t("gate V8: adaptive map key must match the URL format and page", () => {
+  const root = "http://stub/storage/v1/object/public/daily-content-posters/2026-11-17/";
+  const v = gate.evaluateAutonomousGate(gateInput({
+    poster: gatePoster({
+      urls: { portrait: `${root}portrait.png`, "portrait-p2": `${root}square-p3.png` },
+      checksums: { portrait: "a".repeat(64), "portrait-p2": "b".repeat(64) },
+    }),
+  }));
+  assert.equal(gateResult(v, "finalized_asset_integrity").pass, false);
+});
+t("gate V8: singular poster_url remains page-1-only", () => {
+  const root = "http://stub/storage/v1/object/public/daily-content-posters/2026-11-17/";
+  const v = gate.evaluateAutonomousGate(gateInput({ poster: gatePoster({ url: `${root}portrait-p2.png` }) }));
+  assert.equal(gateResult(v, "finalized_asset_integrity").pass, false);
+  const nonPortrait = gate.evaluateAutonomousGate(gateInput({ poster: gatePoster({ url: `${root}square.png` }) }));
+  assert.equal(gateResult(nonPortrait, "finalized_asset_integrity").pass, false);
+});
+t("gate V8: portrait page-1 checksum map must match singular checksum", () => {
+  const checksumMismatch = gate.evaluateAutonomousGate(gateInput({
+    poster: gatePoster({ checksums: { portrait: "b".repeat(64) } }),
+  }));
+  assert.equal(gateResult(checksumMismatch, "finalized_asset_integrity").detail, "poster_checksums.portrait must match poster_checksum");
+});
+t("gate V8: URL and checksum maps must have identical keys", () => {
+  const root = "http://stub/storage/v1/object/public/daily-content-posters/2026-11-17/";
+  const v = gate.evaluateAutonomousGate(gateInput({
+    poster: gatePoster({
+      urls: { portrait: `${root}portrait.png`, "portrait-p2": `${root}portrait-p2.png` },
+      checksums: { portrait: "a".repeat(64) },
+    }),
+  }));
+  assert.equal(gateResult(v, "finalized_asset_integrity").detail, "poster_urls and poster_checksums must have identical keys");
+});
+t("gate V8: adaptive page-4 map key is rejected", () => {
+  const root = "http://stub/storage/v1/object/public/daily-content-posters/2026-11-17/";
+  const v = gate.evaluateAutonomousGate(gateInput({
+    poster: gatePoster({
+      urls: { portrait: `${root}portrait.png`, "portrait-p4": `${root}portrait-p4.png` },
+      checksums: { portrait: "a".repeat(64), "portrait-p4": "b".repeat(64) },
+    }),
+  }));
+  assert.equal(gateResult(v, "finalized_asset_integrity").pass, false);
+});
+t("gate V8: adaptive map URL for another date is rejected", () => {
+  const root = "http://stub/storage/v1/object/public/daily-content-posters/2026-11-17/";
+  const v = gate.evaluateAutonomousGate(gateInput({
+    poster: gatePoster({
+      urls: {
+        portrait: `${root}portrait.png`,
+        "portrait-p2": "http://stub/storage/v1/object/public/daily-content-posters/2026-11-16/portrait-p2.png",
+      },
+      checksums: { portrait: "a".repeat(64), "portrait-p2": "b".repeat(64) },
+    }),
+  }));
+  assert.equal(gateResult(v, "finalized_asset_integrity").pass, false);
+});
+t("gate V8: adaptive page-1 suffix is rejected", () => {
+  const root = "http://stub/storage/v1/object/public/daily-content-posters/2026-11-17/";
+  const v = gate.evaluateAutonomousGate(gateInput({
+    poster: gatePoster({
+      urls: { portrait: `${root}portrait.png`, square: `${root}square-p1.png` },
+      checksums: { portrait: "a".repeat(64), square: "b".repeat(64) },
+    }),
+  }));
+  assert.equal(gateResult(v, "finalized_asset_integrity").pass, false);
+  assert.match(gateResult(v, "finalized_asset_integrity").detail, /poster_urls\[square\]/);
 });
 t("gate V8: poster generated on another date -> fail", () => {
   const v = gate.evaluateAutonomousGate(gateInput({ poster: gatePoster({ generatedAt: "2026-11-16T02:00:00.000Z" }) }));

@@ -174,14 +174,18 @@ permissions:
 jobs:
   generate-poster:
     runs-on: ubuntu-latest
+    concurrency:
+      group: daily-content-poster-${{ inputs.kolkata_date || 'today' }}
+      cancel-in-progress: false
     env:
       PROD_URL: https://llicfiepatzgllmjhzbw.supabase.co
-      PROD_ANON_KEY: ${{ secrets.PROD_ANON_KEY }}
-      PROD_ADMIN_EMAIL: ${{ secrets.PROD_ADMIN_EMAIL }}
-      PROD_ADMIN_PASSWORD: ${{ secrets.PROD_ADMIN_PASSWORD }}
-      PROD_CRON_SECRET: ${{ secrets.PROD_CRON_SECRET }}
     steps:
       - name: Validate inputs and secrets
+        env:
+          PROD_ANON_KEY: ${{ secrets.PROD_ANON_KEY }}
+          PROD_ADMIN_EMAIL: ${{ secrets.PROD_ADMIN_EMAIL }}
+          PROD_ADMIN_PASSWORD: ${{ secrets.PROD_ADMIN_PASSWORD }}
+          PROD_CRON_SECRET: ${{ secrets.PROD_CRON_SECRET }}
         run: |
           set -euo pipefail
           if [ "${{ inputs.confirm }}" != "true" ]; then
@@ -194,12 +198,6 @@ jobs:
           echo "::add-mask::$PROD_ANON_KEY"
           echo "::add-mask::$PROD_ADMIN_PASSWORD"
           echo "::add-mask::$PROD_CRON_SECRET"
-          if [ -n "${{ inputs.kolkata_date }}" ]; then
-            case "${{ inputs.kolkata_date }}" in
-              ????-??-??) ;;
-              *) echo "kolkata_date must be YYYY-MM-DD."; exit 1 ;;
-            esac
-          fi
           echo "Inputs validated; secrets present (values never shown)."
           echo "Target: production only (llicfiepatzgllmjhzbw)."
 
@@ -211,6 +209,12 @@ jobs:
         with:
           node-version: '22'
           cache: npm
+
+      - name: Strictly validate Kolkata date
+        id: validate
+        env:
+          KOLKATA_DATE_INPUT: ${{ inputs.kolkata_date }}
+        run: node scripts/daily-content/workflow-guards.mjs validate-date
 
       - name: Install dependencies
         run: |
@@ -225,61 +229,45 @@ jobs:
       - name: Resolve date and pre-check publication
         id: precheck
         env:
+          DATE: ${{ steps.validate.outputs.kolkata_date }}
           COMPARE: ${{ inputs.compare }}
           FORCE: ${{ inputs.force }}
           LAYOUT: ${{ inputs.layout }}
+          PROD_ANON_KEY: ${{ secrets.PROD_ANON_KEY }}
+          PROD_ADMIN_EMAIL: ${{ secrets.PROD_ADMIN_EMAIL }}
+          PROD_ADMIN_PASSWORD: ${{ secrets.PROD_ADMIN_PASSWORD }}
+          PROD_CRON_SECRET: ${{ secrets.PROD_CRON_SECRET }}
         run: |
           set -euo pipefail
-          if [ -n "${{ inputs.kolkata_date }}" ]; then
-            DATE="${{ inputs.kolkata_date }}"
-          else
-            DATE=$(TZ=Asia/Kolkata date +%F)
-          fi
+          DATE="${DATE:?Validated Kolkata date is missing.}"
           if [ "$COMPARE" = "true" ] && [ "$LAYOUT" = "legacy" ]; then
             echo "compare=true requires a Bengali-first layout (a, b or c), not legacy."
             exit 1
           fi
           echo "kolkata_date=$DATE" >> "$GITHUB_OUTPUT"
           echo "Date: $DATE"
-          # Split flow (Phase 3): the row may be PLANNED (created by
-          # plan_only) or PUBLISHED (legacy path). Anon RLS cannot see
-          # a planned row, so read with the admin JWT (the "Admins read
-          # publications" policy already covers it — migration
-          # 202611030001, applied in production). The token is masked
-          # immediately and lives only in this step.
-          TOKEN_RESP=$(curl -s --max-time 30 -X POST "$PROD_URL/auth/v1/token?grant_type=password" \
-            -H "apikey: $PROD_ANON_KEY" -H "Content-Type: application/json" \
-            -d "{\"email\": \"$PROD_ADMIN_EMAIL\", \"password\": \"$PROD_ADMIN_PASSWORD\"}")
-          ADMIN_TOKEN=$(echo "$TOKEN_RESP" | python3 -c "
-          import json, sys
-          print(json.load(sys.stdin).get('access_token') or '')
-          ")
-          if [ -z "$ADMIN_TOKEN" ]; then
+          # Planned rows are not visible through anon RLS. The helper uses
+          # the existing Admin read path, verifies token expiry, keeps the
+          # token in memory only, and returns only the requested row.
+          if ! ROW=$(node scripts/daily-content/workflow-guards.mjs read-publication); then
             echo "Admin sign-in failed."
-            # Record the failure like a render failure (CRON-secret call —
-            # no admin token needed), so it counts toward quarantine and the
-            # text-only fallback can fire after a second failure. Best
-            # effort: set_poster 404s when no row exists for the date.
-            curl -s --max-time 30 -X POST "$PROD_URL/functions/v1/daily-content" \
+            FAILURE_BODY=$(python3 -c 'import json,os; print(json.dumps({"action":"set_poster","kolkata_date":os.environ["DATE"],"poster_qc_status":"failed","poster_error":"precheck:admin_readback_failed"}))')
+            curl -sS --max-time 30 -X POST "$PROD_URL/functions/v1/daily-content" \
               -H "Authorization: Bearer $PROD_CRON_SECRET" \
-              -H "Content-Type: application/json" \
-              -d "{\"action\":\"set_poster\",\"kolkata_date\":\"$DATE\",\"poster_qc_status\":\"failed\",\"poster_error\":\"precheck:admin_sign_in_failed\"}" || true
+              -H "Content-Type: application/json" -d "$FAILURE_BODY" || true
             exit 1
           fi
-          echo "::add-mask::$ADMIN_TOKEN"
-          ROW=$(curl -s --max-time 30 "$PROD_URL/rest/v1/daily_content_publications?kolkata_date=eq.$DATE&select=id,status,poster_url,poster_qc_status,poster_error,hadith_ref,hadith_source_line,cards" \
-            -H "apikey: $PROD_ANON_KEY" -H "Authorization: Bearer $ADMIN_TOKEN")
           mkdir -p poster-out
-          echo "$ROW" | python3 -c "
+          printf '%s' "$ROW" | DATE="$DATE" COMPARE="$COMPARE" FORCE="$FORCE" GITHUB_OUTPUT="$GITHUB_OUTPUT" python3 -c "
           import json, sys, os
           rows = json.load(sys.stdin)
           if not rows:
-              print('NO PUBLICATION for', '$DATE', '— nothing to poster. Exiting cleanly.')
+              print('NO PUBLICATION for', os.environ['DATE'], '— nothing to poster. Exiting cleanly.')
               sys.exit(3)
-          r = rows[0]
+          r = rows[0] if isinstance(rows, list) else rows
           status = r.get('status')
           if status == 'failed':
-              print('Publication is failed for', '$DATE', '— nothing to poster. Exiting cleanly.')
+              print('Publication is failed for', os.environ['DATE'], '— nothing to poster. Exiting cleanly.')
               sys.exit(3)
           if status not in ('planned', 'published'):
               print('Publication status is', status, '— nothing to poster. Exiting cleanly.')
@@ -288,7 +276,7 @@ jobs:
               if os.environ.get('COMPARE') == 'true':
                   print('COMPARE mode: existing passed poster ignored — rendering a comparison copy.')
               else:
-                  print('POSTER ALREADY EXISTS (QC passed) for', '$DATE', '— idempotent skip. Exiting cleanly.')
+                  print('POSTER ALREADY EXISTS (QC passed) for', os.environ['DATE'], '— idempotent skip. Exiting cleanly.')
                   sys.exit(4)
           if r.get('poster_qc_status') == 'failed' and (r.get('poster_error') or '').startswith('quarantined:'):
               if os.environ.get('COMPARE') == 'true':
@@ -296,7 +284,7 @@ jobs:
               elif os.environ.get('FORCE') == 'true':
                   print('FORCE: quarantined row re-attempted by explicit input — rendering anyway.')
               else:
-                  print('QUARANTINED — needs review for', '$DATE', '— poster failed twice. No render. Exiting cleanly.')
+                  print('QUARANTINED — needs review for', os.environ['DATE'], '— poster failed twice. No render. Exiting cleanly.')
                   sys.exit(3)
           plan_mode = 'true' if status == 'planned' else 'false'
           with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
@@ -304,7 +292,7 @@ jobs:
               f.write('plan_mode=' + plan_mode + '\n')
           if status == 'planned':
               plan = {
-                  'kolkata_date': '$DATE',
+                  'kolkata_date': os.environ['DATE'],
                   'hadith_ref': r.get('hadith_ref'),
                   'hadith_source_line': r.get('hadith_source_line'),
                   'cards': r.get('cards') or [],
@@ -329,6 +317,7 @@ jobs:
           VITE_ENABLE_DEMO_ROUTES: 'true'
           VITE_SUPABASE_URL: ${{ env.PROD_URL }}
           VITE_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.PROD_ANON_KEY }}
+          PROD_ANON_KEY: ${{ secrets.PROD_ANON_KEY }}
         run: |
           set -euo pipefail
           npm run build
@@ -343,6 +332,10 @@ jobs:
           LAYOUT: ${{ inputs.layout }}
           COMPARE: ${{ inputs.compare }}
           PLAN_MODE: ${{ steps.precheck.outputs.plan_mode }}
+          PROD_ANON_KEY: ${{ secrets.PROD_ANON_KEY }}
+          PROD_ADMIN_EMAIL: ${{ secrets.PROD_ADMIN_EMAIL }}
+          PROD_ADMIN_PASSWORD: ${{ secrets.PROD_ADMIN_PASSWORD }}
+          PROD_CRON_SECRET: ${{ secrets.PROD_CRON_SECRET }}
         run: |
           set -euo pipefail
           # Split flow: a planned row renders from its plan JSON
@@ -371,49 +364,143 @@ jobs:
             PLAN_PARAM=""
           fi
           FAILED=""
-          for FORMAT in $(echo "$FORMATS" | tr ',' ' '); do
-            case "$FORMAT" in portrait|square|wide|story) ;; *) echo "Unknown format: $FORMAT"; FAILED="$FAILED $FORMAT"; continue ;; esac
-            echo "=== format: $FORMAT ==="
-            PNG="poster-out/poster-$DATE-$FORMAT.png"
+          # Portrait/square already have a bounded, exact-coverage adaptive
+          # renderer. Use it for normal production renders (not compare mode)
+          # so long Bengali is paginated rather than forced below its readable
+          # font floor or clipped. Keep wide/story and comparison behavior as-is.
+          ADAPTIVE="false"
+          FORMATS_NORMALIZED="$(echo "$FORMATS" | tr -d '[:space:]')"
+          if [ "$COMPARE" != "true" ]; then
+            HAS_PORTRAIT="false"
+            ONLY_PORTRAIT_SQUARE="true"
+            for FORMAT in $(echo "$FORMATS_NORMALIZED" | tr ',' ' '); do
+              case "$FORMAT" in
+                portrait) HAS_PORTRAIT="true" ;;
+                square) ;;
+                *) ONLY_PORTRAIT_SQUARE="false" ;;
+              esac
+            done
+            if [ "$HAS_PORTRAIT" = "true" ] && [ "$ONLY_PORTRAIT_SQUARE" = "true" ]; then
+              ADAPTIVE="true"
+            fi
+          fi
+          if [ "$ADAPTIVE" = "true" ]; then
+            # Probe portrait page 1 to learn the mode + pageCount; the probe
+            # is reused and all requested format/page pairs are rendered.
+            echo "=== adaptive probe: portrait page 1 ==="
+            PROBE_PNG="poster-out/poster-$DATE-portrait-p1.png"
+            PROBE_JSON="poster-out/render-portrait-p1.json"
             if ! node scripts/daily-content/poster/render-poster.mjs \
-                --url "http://127.0.0.1:4173/demo/daily-content/poster-render?date=$DATE&format=$FORMAT&layout=$LAYOUT$PLAN_PARAM" \
-                --out "$PNG" > "poster-out/render-$FORMAT.json"; then
-              echo "Render FAILED for $FORMAT:"
-              cat "poster-out/render-$FORMAT.json"
-              FAILED="$FAILED $FORMAT"
-              continue
-            fi
-            cat "poster-out/render-$FORMAT.json"
-            echo "---"
-            if [ "$COMPARE" = "true" ]; then
-              OBJECT_PATH="$DATE/compare/$LAYOUT-$FORMAT.png"
+                --url "http://127.0.0.1:4173/demo/daily-content/poster-render?date=$DATE&format=portrait&layout=$LAYOUT&adaptive=1&page=1$PLAN_PARAM" \
+                --out "$PROBE_PNG" > "$PROBE_JSON"; then
+              echo "Probe render FAILED (portrait page 1):"
+              cat "$PROBE_JSON"
+              FAILED="$FAILED portrait-p1"
             else
-              OBJECT_PATH="$DATE/$FORMAT.png"
+              cat "$PROBE_JSON"
+              echo "---"
+              PAGE_COUNT="$(python3 -c "import json; a=json.load(open('$PROBE_JSON')).get('adaptive') or {}; print(a.get('pageCount') or '')")"
+              ADAPTIVE_MODE="$(python3 -c "import json; a=json.load(open('$PROBE_JSON')).get('adaptive') or {}; print(a.get('mode') or '')")"
+              case "$PAGE_COUNT" in
+                1|2|3) ;;
+                *) echo "Adaptive plan missing or pageCount out of range (1-3): mode=$ADAPTIVE_MODE pageCount=$PAGE_COUNT"; FAILED="$FAILED portrait-p1" ;;
+              esac
+              if [ -z "$FAILED" ]; then
+                echo "Adaptive mode: $ADAPTIVE_MODE, pages: $PAGE_COUNT"
+                if ! node scripts/daily-content/poster/upload-poster.mjs \
+                    --file "$PROBE_PNG" \
+                    --object-path "$DATE/portrait.png" > "poster-out/upload-portrait-p1.json"; then
+                  echo "Upload FAILED for portrait-p1:"
+                  cat "poster-out/upload-portrait-p1.json"
+                  FAILED="$FAILED portrait-p1"
+                else
+                  cat "poster-out/upload-portrait-p1.json"
+                  echo "---"
+                fi
+              fi
+              if [ -z "$FAILED" ]; then
+                for PAGE in $(seq 1 "$PAGE_COUNT"); do
+                  for FORMAT in $(echo "$FORMATS_NORMALIZED" | tr ',' ' '); do
+                    case "$FORMAT" in portrait|square) ;; *) echo "Unknown adaptive format: $FORMAT"; FAILED="$FAILED $FORMAT-p$PAGE"; continue ;; esac
+                    if [ "$PAGE" = "1" ] && [ "$FORMAT" = "portrait" ]; then
+                      continue
+                    fi
+                    echo "=== page $PAGE, format: $FORMAT ==="
+                    PNG="poster-out/poster-$DATE-$FORMAT-p$PAGE.png"
+                    RENDER_JSON="poster-out/render-$FORMAT-p$PAGE.json"
+                    if [ "$PAGE" = "1" ]; then
+                      OBJECT_NAME="$FORMAT"
+                    else
+                      OBJECT_NAME="$FORMAT-p$PAGE"
+                    fi
+                    if ! node scripts/daily-content/poster/render-poster.mjs \
+                        --url "http://127.0.0.1:4173/demo/daily-content/poster-render?date=$DATE&format=$FORMAT&layout=$LAYOUT&adaptive=1&page=$PAGE$PLAN_PARAM" \
+                        --out "$PNG" > "$RENDER_JSON"; then
+                      echo "Render FAILED for $FORMAT page $PAGE:"
+                      cat "$RENDER_JSON"
+                      FAILED="$FAILED $FORMAT-p$PAGE"
+                      continue
+                    fi
+                    cat "$RENDER_JSON"
+                    echo "---"
+                    if ! node scripts/daily-content/poster/upload-poster.mjs \
+                        --file "$PNG" \
+                        --object-path "$DATE/$OBJECT_NAME.png" > "poster-out/upload-$FORMAT-p$PAGE.json"; then
+                      echo "Upload FAILED for $FORMAT page $PAGE:"
+                      cat "poster-out/upload-$FORMAT-p$PAGE.json"
+                      FAILED="$FAILED $FORMAT-p$PAGE"
+                      continue
+                    fi
+                    cat "poster-out/upload-$FORMAT-p$PAGE.json"
+                    echo "---"
+                  done
+                done
+              fi
             fi
-            if ! node scripts/daily-content/poster/upload-poster.mjs \
-                --file "$PNG" \
-                --object-path "$OBJECT_PATH" \
-                --supabase-url "$PROD_URL" \
-                --anon-key "$PROD_ANON_KEY" \
-                --admin-email "$PROD_ADMIN_EMAIL" \
-                --admin-password "$PROD_ADMIN_PASSWORD" > "poster-out/upload-$FORMAT.json"; then
-              echo "Upload FAILED for $FORMAT:"
+          else
+            # Preserve the original single-image path for compare mode and
+            # formats whose adaptive layout is not supported (wide/story).
+            for FORMAT in $(echo "$FORMATS" | tr ',' ' '); do
+              case "$FORMAT" in portrait|square|wide|story) ;; *) echo "Unknown format: $FORMAT"; FAILED="$FAILED $FORMAT"; continue ;; esac
+              echo "=== format: $FORMAT ==="
+              PNG="poster-out/poster-$DATE-$FORMAT.png"
+              if ! node scripts/daily-content/poster/render-poster.mjs \
+                  --url "http://127.0.0.1:4173/demo/daily-content/poster-render?date=$DATE&format=$FORMAT&layout=$LAYOUT$PLAN_PARAM" \
+                  --out "$PNG" > "poster-out/render-$FORMAT.json"; then
+                echo "Render FAILED for $FORMAT:"
+                cat "poster-out/render-$FORMAT.json"
+                FAILED="$FAILED $FORMAT"
+                continue
+              fi
+              cat "poster-out/render-$FORMAT.json"
+              echo "---"
+              if [ "$COMPARE" = "true" ]; then
+                OBJECT_PATH="$DATE/compare/$LAYOUT-$FORMAT.png"
+              else
+                OBJECT_PATH="$DATE/$FORMAT.png"
+              fi
+              if ! node scripts/daily-content/poster/upload-poster.mjs \
+                  --file "$PNG" \
+                  --object-path "$OBJECT_PATH" > "poster-out/upload-$FORMAT.json"; then
+                echo "Upload FAILED for $FORMAT:"
+                cat "poster-out/upload-$FORMAT.json"
+                FAILED="$FAILED $FORMAT"
+                continue
+              fi
               cat "poster-out/upload-$FORMAT.json"
-              FAILED="$FAILED $FORMAT"
-              continue
-            fi
-            cat "poster-out/upload-$FORMAT.json"
-            echo "---"
-          done
+              echo "---"
+            done
+          fi
           if [ -n "$FAILED" ]; then
             echo "FAILED formats:$FAILED — stopping."
             if [ "$COMPARE" != "true" ]; then
               echo "Recording poster failure on the publication row."
               REASON="render_or_upload_failed:${FAILED# }"
-              RESP=$(curl -s --max-time 60 -w '\n%{http_code}' -X POST "$PROD_URL/functions/v1/daily-content" \
+              FAILURE_BODY=$(REASON="$REASON" DATE="$DATE" python3 -c 'import json,os; print(json.dumps({"action":"set_poster","kolkata_date":os.environ["DATE"],"poster_qc_status":"failed","poster_error":os.environ["REASON"]}))')
+              RESP=$(curl -sS --max-time 60 -w '\n%{http_code}' -X POST "$PROD_URL/functions/v1/daily-content" \
                 -H 'Content-Type: application/json' \
                 -H "Authorization: Bearer $PROD_CRON_SECRET" \
-                -d "{\"action\":\"set_poster\",\"kolkata_date\":\"$DATE\",\"poster_qc_status\":\"failed\",\"poster_error\":\"$REASON\"}")
+                -d "$FAILURE_BODY")
               echo "$RESP" | head -c 2000
               echo ""
             else
@@ -426,31 +513,75 @@ jobs:
           echo "poster_failed=false" >> "$GITHUB_OUTPUT"
 
       - name: Finalize asset via set_poster
+        id: finalize
         if: steps.precheck.outputs.precheck_skip != 'true' && inputs.compare != true
         env:
           DATE: ${{ steps.precheck.outputs.kolkata_date }}
           FORMATS: ${{ inputs.formats }}
+          PROD_CRON_SECRET: ${{ secrets.PROD_CRON_SECRET }}
         run: |
           set -euo pipefail
           python3 - <<'PYEOF'
-          import json, os
+          import glob, json, os, re
           date = os.environ["DATE"]
           formats = [f.strip() for f in os.environ["FORMATS"].split(",") if f.strip()]
+          page_count = 1
           urls, checksums, scene = {}, {}, None
-          for fmt in formats:
-              with open(f"poster-out/render-{fmt}.json") as f:
-                  r = json.load(f)
-              assert r.get("ok"), f"render {fmt} not ok"
-              if scene is None:
-                  scene = r["backgroundId"]
-              elif scene != r["backgroundId"]:
-                  raise SystemExit(f"scene mismatch across formats: {scene} vs {r['backgroundId']}")
-              with open(f"poster-out/upload-{fmt}.json") as f:
-                  u = json.load(f)
-              assert u.get("ok"), f"upload {fmt} not ok"
-              urls[fmt] = u["publicUrl"]
-              checksums[fmt] = u["checksum"]
+          probe_path = "poster-out/render-portrait-p1.json"
+          if os.path.exists(probe_path):
+              with open(probe_path) as f:
+                  probe = json.load(f)
+              assert probe.get("ok"), "adaptive probe render not ok"
+              adaptive = probe.get("adaptive") or {}
+              page_count = adaptive.get("pageCount")
+              assert page_count in (1, 2, 3), f"unexpected pageCount: {page_count}"
+              mode = adaptive.get("mode")
+              print(f"Adaptive set: mode={mode} pages={page_count} formats={formats}")
+              seen = set()
+              for path in sorted(glob.glob("poster-out/render-*-p*.json")):
+                  match = re.match(r"poster-out/render-(.+)-p(\d)\.json$", path)
+                  assert match, f"unexpected render file: {path}"
+                  fmt, page = match.group(1), int(match.group(2))
+                  assert fmt in formats, f"render for unexpected format: {fmt}"
+                  assert 1 <= page <= page_count, f"render page out of range: {fmt} p{page}"
+                  with open(path) as f:
+                      r = json.load(f)
+                  assert r.get("ok"), f"render {fmt} p{page} not ok"
+                  a = r.get("adaptive") or {}
+                  assert a.get("pageCount") == page_count, f"pageCount mismatch on {fmt} p{page}"
+                  assert a.get("mode") == mode, f"mode mismatch on {fmt} p{page}"
+                  assert a.get("coverageOk") is True, f"text coverage failed on {fmt} p{page}"
+                  if scene is None:
+                      scene = r["backgroundId"]
+                  elif scene != r["backgroundId"]:
+                      raise SystemExit(f"scene mismatch across set: {scene} vs {r['backgroundId']} ({fmt} p{page})")
+                  with open(f"poster-out/upload-{fmt}-p{page}.json") as f:
+                      u = json.load(f)
+                  assert u.get("ok"), f"upload {fmt} p{page} not ok"
+                  key = fmt if page == 1 else f"{fmt}-p{page}"
+                  urls[key] = u["publicUrl"]
+                  checksums[key] = u["checksum"]
+                  seen.add((fmt, page))
+              expected = {(fmt, p) for fmt in formats for p in range(1, page_count + 1)}
+              assert seen == expected, f"render set incomplete: missing {sorted(expected - seen)}, extra {sorted(seen - expected)}"
+          else:
+              for fmt in formats:
+                  with open(f"poster-out/render-{fmt}.json") as f:
+                      r = json.load(f)
+                  assert r.get("ok"), f"render {fmt} not ok"
+                  if scene is None:
+                      scene = r["backgroundId"]
+                  elif scene != r["backgroundId"]:
+                      raise SystemExit(f"scene mismatch across formats: {scene} vs {r['backgroundId']}")
+                  with open(f"poster-out/upload-{fmt}.json") as f:
+                      u = json.load(f)
+                  assert u.get("ok"), f"upload {fmt} not ok"
+                  urls[fmt] = u["publicUrl"]
+                  checksums[fmt] = u["checksum"]
           assert "portrait" in urls, "portrait (primary) is required"
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write("expected_formats=" + ",".join(formats) + "\n")
+              out.write("expected_page_count=" + str(page_count) + "\n")
           body = {
               "action": "set_poster",
               "kolkata_date": date,
@@ -488,33 +619,18 @@ jobs:
         if: steps.precheck.outputs.precheck_skip != 'true' && inputs.compare != true
         env:
           DATE: ${{ steps.precheck.outputs.kolkata_date }}
+          EXPECTED_ROW_STATUS: ${{ steps.precheck.outputs.row_status }}
+          EXPECTED_FORMATS: ${{ steps.finalize.outputs.expected_formats }}
+          EXPECTED_PAGE_COUNT: ${{ steps.finalize.outputs.expected_page_count }}
+          PROD_ANON_KEY: ${{ secrets.PROD_ANON_KEY }}
+          PROD_ADMIN_EMAIL: ${{ secrets.PROD_ADMIN_EMAIL }}
+          PROD_ADMIN_PASSWORD: ${{ secrets.PROD_ADMIN_PASSWORD }}
         run: |
           set -euo pipefail
-          # Unlike the rehearsal poster workflow, this workflow does
-          # NOT publish: the row stays planned until the publish
-          # workflow (dispatched below) calls publish_planned. So the
-          # assertion here is planned + QC-passed, not published.
-          curl -s --max-time 30 "$PROD_URL/rest/v1/daily_content_publications?kolkata_date=eq.$DATE&select=kolkata_date,status,poster_asset_id,poster_storage_path,poster_url,poster_urls,poster_checksum,poster_scene_id,poster_qc_status,poster_generated_at" \
-            -H "apikey: $PROD_ANON_KEY" -H "Authorization: Bearer $PROD_ANON_KEY" \
-            | python3 -c "
-          import json, sys
-          rows = json.load(sys.stdin)
-          assert rows, 'publication row missing after set_poster'
-          r = rows[0]
-          assert r.get('status') == 'planned', r
-          assert r.get('poster_qc_status') == 'passed', r
-          assert r.get('poster_url'), r
-          assert r.get('poster_checksum'), r
-          assert r.get('poster_asset_id') == 'poster:' + '$DATE', r
-          print('FINALIZED ASSET VERIFIED (row still planned — publish is the next workflow):')
-          print(' asset_id:', r['poster_asset_id'])
-          print(' storage_path:', r['poster_storage_path'])
-          print(' poster_url:', r['poster_url'])
-          print(' checksum:', r['poster_checksum'])
-          print(' scene:', r['poster_scene_id'])
-          print(' qc_status:', r['poster_qc_status'])
-          print(' generated_at:', r['poster_generated_at'])
-          "
+          # Planned rows are admin-only under the existing RLS policy.
+          # The helper signs in as the existing Admin and uses that short-lived
+          # JWT only in memory for Authorization; public RLS remains unchanged.
+          node scripts/daily-content/workflow-guards.mjs read-planned-row
 
       - name: Dispatch publish workflow
         if: steps.precheck.outputs.precheck_skip != 'true' && inputs.compare != true
@@ -530,18 +646,8 @@ jobs:
           # refuses a row whose poster is not QC-passed and dedupes
           # an already-published row. The first push goes out WITH
           # the poster image.
-          # Concurrency guard: never dispatch while a publish run is
-          # already queued/running — publishPlanned dedupes, but a
-          # second dispatch is pure waste.
-          ACTIVE=$(gh api "repos/abedinmolla2025/noorapp/actions/workflows/phase-e-publish-production.yml/runs?per_page=5" | python3 -c "
-          import json, sys
-          runs = json.load(sys.stdin).get('workflow_runs') or []
-          print(sum(1 for r in runs if r.get('status') in ('queued', 'in_progress')))
-          ")
-          if [ "$ACTIVE" != "0" ]; then
-            echo "A publish run is already active ($ACTIVE) — skipping this dispatch (the in-flight run owns the publish)."
-            exit 0
-          fi
+          # Per-date concurrency in the publish workflow serializes the
+          # dispatch target without suppressing a legitimate recovery run.
           gh api --method POST \
             /repos/abedinmolla2025/noorapp/actions/workflows/phase-e-publish-production.yml/dispatches \
             -f ref='main' \

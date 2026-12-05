@@ -8,17 +8,14 @@
  *   node scripts/daily-content/poster/upload-poster.mjs \
  *     --file /tmp/poster-2026-11-15-portrait.png \
  *     --object-path 2026-11-15/portrait.png \
- *     --supabase-url https://cazdbxxffvdnsdatjsrx.supabase.co \
- *     --anon-key "$REHEARSAL_ANON_KEY" \
- *     --admin-email "$REHEARSAL_ADMIN_EMAIL" \
- *     --admin-password "$REHEARSAL_ADMIN_PASSWORD"
+ *     (PROD_URL, PROD_ANON_KEY, PROD_ADMIN_EMAIL and PROD_ADMIN_PASSWORD
+ *      are supplied through a narrowly scoped step environment)
  *
  * Auth: signs in as the admin user (password grant). The bucket's INSERT
  * policy allows `public.is_admin(auth.uid())`, so the admin JWT can
  * upload; the anon key alone cannot. No service-role key is used or
- * needed. Credentials live only in process env / argv for this run and
- * are never printed (the password is masked by the caller via
- * ::add-mask:: in the workflow).
+ * needed. Credentials are read from process env, never argv or files,
+ * and are never printed.
  *
  * The upload is an upsert to a DETERMINISTIC path
  * (`<kolkata_date>/<format>.png`, or `<kolkata_date>/compare/<layout>-<format>.png`
@@ -49,13 +46,13 @@ function arg(name, fallback = null) {
 
 const file = arg("--file");
 const objectPath = arg("--object-path");
-const supabaseUrl = arg("--supabase-url");
-const anonKey = arg("--anon-key");
-const adminEmail = arg("--admin-email");
-const adminPassword = arg("--admin-password");
+const supabaseUrl = process.env.PROD_URL;
+const anonKey = process.env.PROD_ANON_KEY;
+const adminEmail = process.env.PROD_ADMIN_EMAIL;
+const adminPassword = process.env.PROD_ADMIN_PASSWORD;
 
 if (!file || !objectPath || !supabaseUrl || !anonKey || !adminEmail || !adminPassword) {
-  console.error("usage: upload-poster.mjs --file <png> --object-path <date/format.png> --supabase-url <url> --anon-key <key> --admin-email <email> --admin-password <password>");
+  console.error("usage: upload-poster.mjs --file <png> --object-path <date/format.png>; scoped credentials are unavailable");
   process.exit(2);
 }
 if (!/^\d{4}-\d{2}-\d{2}\/(compare\/[abc]-(portrait|square|wide|story)\.png|(portrait|square|wide|story)(-p[2-3])?\.png)$/.test(objectPath)) {
@@ -79,6 +76,10 @@ async function uploadOnce() {
   });
   if (signInError || !session?.session?.access_token) {
     throw new Error(`admin_sign_in_failed:${signInError?.message ?? "no session"}`);
+  }
+  const tokenTtl = Number(session.session.expires_in);
+  if (!Number.isFinite(tokenTtl) || tokenTtl <= 0 || tokenTtl > 900) {
+    throw new Error("admin_sign_in_failed:token expiry is missing or exceeds 15-minute limit");
   }
   supabase.auth.setSession(session.session);
 

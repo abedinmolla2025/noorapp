@@ -80,7 +80,21 @@ export default async function handler(req: CronRequest) {
       body: JSON.stringify({ dry_run: dryRun, retry_only: retryOnly, dispatch_at: new Date().toISOString() }),
       signal: AbortSignal.timeout(60_000),
     });
-    return json(200, { ok: res.ok, status: res.status, dry_run: dryRun, retry_only: retryOnly });
+    let downstream: unknown;
+    try {
+      downstream = await res.json();
+    } catch {
+      downstream = null;
+    }
+    const businessOk = !!downstream && typeof downstream === "object"
+      && (downstream as { ok?: unknown }).ok === true;
+    const ok = res.ok && businessOk;
+    return json(ok ? 200 : (res.ok ? 502 : res.status), {
+      ok,
+      status: res.status,
+      dry_run: dryRun,
+      retry_only: retryOnly,
+    });
   } catch {
     return json(502, { ok: false, error: "Daily content dispatch failed." });
   }
