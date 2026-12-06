@@ -1,0 +1,153 @@
+# Rehearsal Push Delivery — read-only root-cause probe (manual)
+#
+# Investigates the 9 failed push deliveries from the 2026-12-06 rehearsal
+# publish (publication 745ace66-0eca-4b84-8683-d7f05b01d26d) WITHOUT
+# changing anything: SELECT-only queries against the REHEARSAL project
+# (cazdbxxffvdnsdatjsrx) via the Supabase Management API SQL endpoint,
+# using the owner-created repo secret SUPABASE_ACCESS_TOKEN.
+#
+# What this workflow NEVER does:
+#   - no INSERT / UPDATE / DELETE / DDL, no function deploy, no secret
+#     change, no config change, no push send, no retry, no test
+#     notification — SELECT statements only;
+#   - never targets production (the project ref is a literal; there is
+#     no production target, no fallback, no input that can change it);
+#   - never selects the device_push_tokens.token column (it holds Web Push
+#     subscription key material) and never requests any secret VALUE —
+#     only secret-independent read queries run here;
+#   - device_id values are truncated to 8 characters (anonymous labels
+#     for the 9-device breakdown); full identifiers never appear;
+#   - error text is truncated to 300 characters (provider error messages
+#     contain no credentials, but the cap is defense in depth).
+#
+# The access token is masked with ::add-mask:: immediately and is NEVER
+# echoed, logged, or written to any file. Only the sanitized query
+# results are printed.
+#
+# Queries (all read-only):
+#   Q0  SELECT 1 — proves the Management API SQL endpoint answers.
+#   Q1  The 9 delivery rows for the publication: per-device status,
+#       attempts, error, next_attempt_at, created_at.
+#   Q2  The publication row: status, poster_qc_status, published_at,
+#       and the stored push payload (notification content, not secret).
+#   Q3  Current state of the 9 tokens: enabled, platform, created_at.
+#   Q4  Count of enabled web tokens now (was 9 at send time).
+#   Q5  Duplicate device_id groups among web tokens (cap-logic context).
+
+name: Rehearsal Push Investigation — read-only probe (manual)
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: 'Type true to run the read-only push investigation probe'
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  push-probe:
+    runs-on: ubuntu-latest
+    env:
+      PROJECT_REF: cazdbxxffvdnsdatjsrx
+      PUBLICATION_ID: 745ace66-0eca-4b84-8683-d7f05b01d26d
+    steps:
+      - name: Validate inputs and secrets
+        run: |
+          if [ "${{ inputs.confirm }}" != "true" ]; then
+            echo "confirm must be true; aborting."
+            exit 1
+          fi
+          if [ -z "${{ secrets.SUPABASE_ACCESS_TOKEN }}" ]; then
+            echo "SUPABASE_ACCESS_TOKEN is not set as a repository secret."
+            exit 1
+          fi
+          echo "Inputs validated; secret is present (value never shown)."
+
+      - name: Read-only probe (rehearsal, SELECT only)
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+        run: |
+          set -euo pipefail
+          echo "::add-mask::$SUPABASE_ACCESS_TOKEN"
+          python3 - <<'PYEOF'
+          import json, os, sys, urllib.request, urllib.error
+
+          REF = os.environ["PROJECT_REF"]
+          PUB = os.environ["PUBLICATION_ID"]
+          TOKEN = os.environ["SUPABASE_ACCESS_TOKEN"]
+          URL = f"https://api.supabase.com/v1/projects/{REF}/database/query"
+
+          def sql(query):
+              req = urllib.request.Request(
+                  URL,
+                  data=json.dumps({"query": query}).encode(),
+                  headers={
+                      "Content-Type": "application/json",
+                      "Authorization": "Bearer " + TOKEN,
+                  },
+                  method="POST",
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=60) as r:
+                      return r.status, json.loads(r.read().decode())
+              except urllib.error.HTTPError as e:
+                  return e.code, {"error": e.read().decode()[:300]}
+
+          def show(title, query):
+              print(f"--- {title} ---")
+              code, res = sql(query)
+              print("HTTP:", code)
+              if code != 200:
+                  print("FAILED:", json.dumps(res)[:500])
+                  return None
+              print(json.dumps(res, ensure_ascii=False, indent=1)[:6000])
+              return res
+
+          # Q0: endpoint probe.
+          r = show("Q0 endpoint probe (SELECT 1)", "SELECT 1 AS probe;")
+          if r is None:
+              print("PROBE BLOCKED: the Management API SQL endpoint did not answer.")
+              print("No further queries ran. Fallback: owner runs the same SELECTs")
+              print("in the Supabase dashboard SQL editor.")
+              sys.exit(1)
+
+          # Q1: the 9 delivery rows. device_id truncated to 8 chars; error capped.
+          show("Q1 delivery rows for publication 745ace66",
+               "SELECT left(device_id::text, 8) AS dev, status, attempts, "
+               "left(coalesce(error, ''), 300) AS error, next_attempt_at, created_at "
+               "FROM daily_content_deliveries "
+               "WHERE publication_id = '745ace66-0eca-4b84-8683-d7f05b01d26d' "
+               "ORDER BY created_at;")
+
+          # Q2: the publication row + stored push payload.
+          show("Q2 publication row",
+               "SELECT kolkata_date, status, poster_qc_status, published_at, "
+               "left(push::text, 600) AS push_json "
+               "FROM daily_content_publications "
+               "WHERE id = '745ace66-0eca-4b84-8683-d7f05b01d26d';")
+
+          # Q3: current state of the 9 tokens (never the token column).
+          show("Q3 token states for the 9 deliveries",
+               "SELECT left(t.device_id::text, 8) AS dev, t.enabled, t.platform, t.created_at "
+               "FROM device_push_tokens t "
+               "WHERE t.id IN (SELECT token_id FROM daily_content_deliveries "
+               "WHERE publication_id = '745ace66-0eca-4b84-8683-d7f05b01d26d') "
+               "ORDER BY t.created_at;")
+
+          # Q4: enabled web tokens now.
+          show("Q4 enabled web token count now",
+               "SELECT count(*) AS enabled_web_tokens FROM device_push_tokens "
+               "WHERE enabled = true AND platform = 'web';")
+
+          # Q5: duplicate device_id groups (cap-logic context).
+          show("Q5 duplicate device_id groups (web tokens)",
+               "SELECT left(device_id::text, 8) AS dev, count(*) AS n "
+               "FROM device_push_tokens WHERE platform = 'web' "
+               "GROUP BY device_id HAVING count(*) > 1 ORDER BY n DESC;")
+
+          print("Read-only probe complete. Nothing was written, sent, or changed.")
+          PYEOF
