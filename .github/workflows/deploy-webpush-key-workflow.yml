@@ -1,0 +1,118 @@
+# Deploy webpush-public-key to rehearsal (manual, one-off)
+#
+# The client fetches the VAPID public key from this Edge Function
+# (supabase.functions.invoke("webpush-public-key")). It is NOT deployed
+# on the rehearsal project, so no fresh push subscription can be created
+# against rehearsal — which blocks verifying the VAPID fix end to end.
+# This workflow deploys ONLY this one function, to REHEARSAL only.
+#
+# What it does:
+#   - checks out main (the dispatch branch; never a pinned ref),
+#   - installs the pinned Supabase CLI 3.1.0,
+#   - deploys supabase/functions/webpush-public-key to project
+#     cazdbxxffvdnsdatjsrx (rehearsal) with --yes,
+#   - verifies it appears in `supabase functions list`,
+#   - smoke-checks it over HTTPS with the rehearsal anon key
+#     (verify_jwt = false for this function): expects HTTP 200 with a
+#     non-empty publicKey.
+#
+# What it NEVER does:
+#   - never targets production (the project ref is a literal; no input
+#     can change it); never touches any other function, secret, config,
+#     or database row; never sends a push or a test notification;
+#   - never prints a key value: the smoke check reports only whether
+#     publicKey is present and its length (the public key is public by
+#     design, but there is no need to print it).
+#
+# The function itself is read-only: it reads WEBPUSH_VAPID_PUBLIC_KEY
+# from its environment and returns it. The new rehearsal VAPID pair was
+# set on 2026-12-07, so this deploy also picks up the new public key.
+
+name: Deploy webpush-public-key to Rehearsal (manual)
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: 'Type true to deploy webpush-public-key to REHEARSAL only'
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy-webpush-key:
+    runs-on: ubuntu-latest
+    env:
+      PROJECT_REF: cazdbxxffvdnsdatjsrx
+      FUNCTION_URL: https://cazdbxxffvdnsdatjsrx.supabase.co/functions/v1/webpush-public-key
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pinned Supabase CLI
+        run: |
+          set -euo pipefail
+          npm install -g supabase@3.1.0
+          CLI_VERSION="$(supabase --version)"
+          echo "Supabase CLI version: $CLI_VERSION"
+          case "$CLI_VERSION" in
+            *3.1.0*) ;;
+            *) echo "Unexpected CLI version (want 3.1.0). Refusing."; exit 1 ;;
+          esac
+
+      - name: Project-ref guard (rehearsal only)
+        run: |
+          set -euo pipefail
+          [ "$PROJECT_REF" = "cazdbxxffvdnsdatjsrx" ] || { echo "Ref guard failed."; exit 1; }
+          echo "Project-ref guard passed: $PROJECT_REF (rehearsal only)"
+
+      - name: Deploy webpush-public-key to rehearsal
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ "${{ inputs.confirm }}" != "true" ]; then
+            echo "confirm must be true; aborting."
+            exit 1
+          fi
+          [ -d "supabase/functions/webpush-public-key" ] || { echo "Missing function directory. Refusing."; exit 1; }
+          supabase functions deploy webpush-public-key --project-ref "$PROJECT_REF" --yes
+          echo "webpush-public-key deployed to rehearsal."
+
+      - name: Verify deployed + smoke check (publicKey shape only)
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+          REHEARSAL_ANON_KEY: ${{ secrets.REHEARSAL_ANON_KEY }}
+        run: |
+          set -euo pipefail
+          echo "::add-mask::$REHEARSAL_ANON_KEY"
+          supabase functions list --project-ref "$PROJECT_REF" > /tmp/functions-list.txt
+          cat /tmp/functions-list.txt
+          grep -q "webpush-public-key" /tmp/functions-list.txt || { echo "Function not listed after deploy. Refusing."; exit 1; }
+          echo "webpush-public-key present in the deployed list."
+          python3 - <<'PYEOF'
+          import json, os, urllib.request, urllib.error
+          key = os.environ["REHEARSAL_ANON_KEY"]
+          url = os.environ["FUNCTION_URL"]
+          req = urllib.request.Request(
+              url, data=b"{}",
+              headers={"Content-Type": "application/json",
+                       "apikey": key, "Authorization": "Bearer " + key},
+              method="POST",
+          )
+          try:
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  body = json.loads(r.read().decode())
+                  code = r.status
+          except urllib.error.HTTPError as e:
+              print("Smoke check HTTP:", e.code)
+              raise SystemExit("Smoke check failed: non-200 from webpush-public-key.")
+          print("Smoke check HTTP:", code)
+          pk = body.get("publicKey", "")
+          print("publicKey present:", bool(pk), "| length:", len(pk))
+          if code != 200 or not pk or len(pk) != 87:
+              raise SystemExit("Smoke check failed: expected a non-empty 87-char public key.")
+          print("Smoke check passed: rehearsal serves a VAPID public key.")
+          PYEOF
