@@ -1,0 +1,115 @@
+# Fetch the REHEARSAL anon key as a workflow artifact (manual)
+#
+# The fresh-subscription test page needs the rehearsal project's ANON
+# (publishable) key to upsert a Web Push subscription into
+# device_push_tokens via PostgREST — exactly like the Noor App client
+# does. The anon key is PUBLIC BY DESIGN (it ships in every client
+# bundle, including the public preview site); it is not a secret.
+# Even so, this workflow treats its value with care:
+#
+# What it does (rehearsal project cazdbxxffvdnsdatjsrx only):
+#   - GETs the project's API keys via the Supabase Management API
+#     (SUPABASE_ACCESS_TOKEN repo secret),
+#   - selects ONLY the entry named "anon" (never service_role),
+#   - decodes that key's JWT payload and verifies role == "anon"
+#     (prints only the role, never the key),
+#   - writes the anon key value to ONE file and uploads it as a
+#     workflow artifact (retention 1 day) for the agent to embed in
+#     the test page.
+#
+# What it NEVER does:
+#   - never prints, logs, or echoes any key value (the anon value is
+#     masked; the service_role entry is never read, extracted, or
+#     written anywhere);
+#   - never targets production; never writes to the database, a secret,
+#     or any config; never sends anything.
+#
+# The artifact is downloaded by the agent with `gh run download` and
+# the key is embedded in the test page. The page is a public static
+# page (like the preview bundle, which also ships a publishable key),
+# and it is deleted after the test.
+
+name: Fetch rehearsal anon key (manual)
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: 'Type true to fetch the REHEARSAL anon key into a 1-day artifact'
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  fetch-anon-key:
+    runs-on: ubuntu-latest
+    env:
+      PROJECT_REF: cazdbxxffvdnsdatjsrx
+    steps:
+      - name: Validate inputs and secrets
+        run: |
+          if [ "${{ inputs.confirm }}" != "true" ]; then
+            echo "confirm must be true; aborting."
+            exit 1
+          fi
+          if [ -z "${{ secrets.SUPABASE_ACCESS_TOKEN }}" ]; then
+            echo "SUPABASE_ACCESS_TOKEN is not set as a repository secret."
+            exit 1
+          fi
+          echo "Inputs validated; secret is present (value never shown)."
+
+      - name: Fetch anon key only, verify role, store as artifact
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+        run: |
+          set -euo pipefail
+          echo "::add-mask::$SUPABASE_ACCESS_TOKEN"
+          python3 - <<'PYEOF'
+          import base64, json, os, sys, urllib.request, urllib.error
+
+          REF = os.environ["PROJECT_REF"]
+          TOKEN = os.environ["SUPABASE_ACCESS_TOKEN"]
+          URL = f"https://api.supabase.com/v1/projects/{REF}/api-keys"
+
+          req = urllib.request.Request(
+              URL, headers={"Authorization": "Bearer " + TOKEN}, method="GET")
+          try:
+              with urllib.request.urlopen(req, timeout=60) as r:
+                  keys = json.loads(r.read().decode())
+          except urllib.error.HTTPError as e:
+              print("GET /api-keys HTTP:", e.code)
+              raise SystemExit("Could not list API keys.")
+
+          anon = None
+          for entry in keys if isinstance(keys, list) else []:
+              if entry.get("name") == "anon":
+                  anon = entry.get("api_key")
+          if not anon:
+              print("No entry named 'anon' in the API keys list.")
+              sys.exit(1)
+          print("Found the 'anon' entry. Verifying its JWT role (value never shown).")
+          print(f"::add-mask::{anon}")
+          # Decode the JWT payload and check role == anon (role only is printed).
+          parts = anon.split(".")
+          if len(parts) != 3:
+              raise SystemExit("The anon value is not a JWT; refusing.")
+          payload = parts[1] + "=" * (-len(parts[1]) % 4)
+          claims = json.loads(base64.urlsafe_b64decode(payload).decode())
+          print("JWT role claim:", claims.get("role"), "| ref claim:", claims.get("ref"))
+          if claims.get("role") != "anon" or claims.get("ref") != REF:
+              raise SystemExit("The anon entry is not the rehearsal anon key; refusing.")
+          with open("/tmp/rehearsal-anon-key.txt", "w") as f:
+              f.write(anon)
+          print("Anon key verified (role=anon) and written to the artifact file.")
+          PYEOF
+
+      - name: Upload anon key artifact (1 day)
+        uses: actions/upload-artifact@v4
+        with:
+          name: rehearsal-anon-key
+          path: /tmp/rehearsal-anon-key.txt
+          retention-days: 1
+          if-no-files-found: error
