@@ -1,0 +1,213 @@
+# Rehearsal E2E Test — full isolated flow (manual)
+#
+# Runs the full daily-content split flow against the ISOLATED rehearsal
+# E2E function daily-content-e2e on the REHEARSAL project
+# (cazdbxxffvdnsdatjsrx). All writes stay inside the isolated
+# noorapp_e2e schema and the noorapp-e2e-test bucket. Nothing touches
+# production. Push is stubbed (202, no network), external network is
+# disabled, Facebook is disabled — no real send ever happens.
+#
+# Steps (one Python driver, state passed between calls):
+#   1. plan_only — plans today, writes a planned row (or dedupes if
+#      one already exists). Requires the isolated schema's settings
+#      row to have enabled=true; otherwise the function answers
+#      {ok:false, reason:"paused"} — fail-closed, correct behaviour —
+#      and this workflow stops there with a clear BLOCKED message.
+#   2. e2e_upload_poster — uploads a generated 1080x1350 test PNG
+#      (two-tone, pure-stdlib encoder; clearly test data) as
+#      e2e/<date>/portrait.png; asserts the returned checksum matches.
+#   3. e2e_readback_poster — downloads it back, asserts checksum match.
+#   4. set_poster — records it QC-passed on the planned row
+#      (scene "e2e-test", asset poster:<date>).
+#   5. publish_planned — EXPECTED OUTCOME: 409 gate_hold with
+#      source_reference_integrity in the failed list. The isolated
+#      schema's only hadith is the synthetic seed
+#      (e2e-synthetic-hadith-20261205, book "e2e_test") — the 8-gate
+#      only publishes real Sahih al-Bukhari content, so a hold here
+#      PROVES the safety gate works. A publish (ok:true) would be a
+#      SAFETY FAILURE and fails this workflow loudly.
+#
+# Auth (both repository secrets, created by the owner):
+#   REHEARSAL_ANON_KEY - gateway JWT (the anon key satisfies
+#     verify_jwt) + apikey header.
+#   NOOR_E2E_TEST_KEY - the x-noor-e2e-key header the function gate
+#     requires; the same value is the function's CRON_SECRET alias.
+# NOOR_E2E_TEST_USER_ID is NOT used by the deployed function (the
+# guard is key-only, not identity-bound), so no test-user sign-in
+# and no test-user password are needed for this run.
+#
+# The secrets are masked with ::add-mask:: immediately and are NEVER
+# echoed, logged, or written to any file. Request bodies are never
+# printed (the upload body carries base64 image data). Only statuses,
+# ok flags, reasons, and the plan summary are logged.
+
+name: Rehearsal E2E Test — full isolated flow (manual)
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: 'Type true to run the full rehearsal E2E flow'
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  e2e-full:
+    runs-on: ubuntu-latest
+    env:
+      REHEARSAL_URL: https://cazdbxxffvdnsdatjsrx.supabase.co
+    steps:
+      - name: Validate inputs and secrets
+        run: |
+          if [ "${{ inputs.confirm }}" != "true" ]; then
+            echo "confirm must be true; aborting."
+            exit 1
+          fi
+          if [ -z "${{ secrets.REHEARSAL_ANON_KEY }}" ]; then
+            echo "REHEARSAL_ANON_KEY is not set as a repository secret."
+            exit 1
+          fi
+          if [ -z "${{ secrets.NOOR_E2E_TEST_KEY }}" ]; then
+            echo "NOOR_E2E_TEST_KEY is not set as a repository secret."
+            exit 1
+          fi
+          echo "Inputs validated; both secrets are present (values never shown)."
+
+      - name: Full E2E flow (rehearsal, isolated)
+        env:
+          REHEARSAL_ANON_KEY: ${{ secrets.REHEARSAL_ANON_KEY }}
+          NOOR_E2E_TEST_KEY: ${{ secrets.NOOR_E2E_TEST_KEY }}
+        run: |
+          set -euo pipefail
+          echo "::add-mask::$REHEARSAL_ANON_KEY"
+          echo "::add-mask::$NOOR_E2E_TEST_KEY"
+          python3 - <<'PYEOF'
+          import base64, hashlib, json, struct, sys, urllib.request, zlib
+          from datetime import datetime
+          from zoneinfo import ZoneInfo
+          import os
+
+          BASE = os.environ["REHEARSAL_URL"] + "/functions/v1/daily-content-e2e"
+          ANON = os.environ["REHEARSAL_ANON_KEY"]
+          KEY = os.environ["NOOR_E2E_TEST_KEY"]
+          DATE = datetime.now(ZoneInfo("Asia/Kolkata")).strftime("%Y-%m-%d")
+          print("Kolkata date:", DATE)
+
+          def post(body):
+              req = urllib.request.Request(
+                  BASE,
+                  data=json.dumps(body).encode(),
+                  headers={
+                      "Content-Type": "application/json",
+                      "Authorization": "Bearer " + ANON,
+                      "apikey": ANON,
+                      "x-noor-e2e-key": KEY,
+                  },
+                  method="POST",
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=120) as r:
+                      return r.status, json.loads(r.read().decode())
+              except urllib.error.HTTPError as e:
+                  raw = e.read().decode()
+                  try:
+                      return e.code, json.loads(raw)
+                  except Exception:
+                      return e.code, {"ok": False, "raw": raw[:500]}
+
+          def fail(msg):
+              print("E2E FAIL:", msg)
+              sys.exit(1)
+
+          # -- Step 1: plan_only -------------------------------------------------
+          print("--- Step 1: plan_only ---")
+          code, res = post({"plan_only": True})
+          print("HTTP:", code, "ok:", res.get("ok"), "reason:", res.get("reason"))
+          if res.get("ok") is False and res.get("reason") == "paused":
+              print("E2E BLOCKED: the isolated schema is paused (no daily_content_settings")
+              print("row with enabled=true in the noorapp_e2e schema). The function correctly")
+              print("refused to plan. Seeding/enabling that row is a separate owner/SQL step;")
+              print("nothing further can run until it is enabled.")
+              sys.exit(1)
+          if code != 200 or res.get("ok") is not True:
+              fail(f"plan_only unexpected: HTTP {code} {res}")
+          print("planned:", res.get("planned"), "deduped:", res.get("deduped"),
+                "publication_id:", res.get("publication_id"))
+
+          # -- Step 2: generate a test PNG and upload it -------------------------
+          print("--- Step 2: e2e_upload_poster ---")
+          def png_chunk(typ, data):
+              c = struct.pack(">I", len(data)) + typ + data
+              return c + struct.pack(">I", zlib.crc32(typ + data) & 0xFFFFFFFF)
+          W, H = 1080, 1350
+          row_dark = b"\x00" + bytes([11, 61, 46]) * W
+          row_light = b"\x00" + bytes([24, 120, 88]) * W
+          raw = row_dark * (H - 200) + row_light * 200
+          ihdr = struct.pack(">IIBBBBB", W, H, 8, 2, 0, 0, 0)
+          png = (b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", ihdr)
+                 + png_chunk(b"IDAT", zlib.compress(raw, 9)) + png_chunk(b"IEND", b""))
+          checksum = hashlib.sha256(png).hexdigest()
+          b64 = base64.b64encode(png).decode()
+          print("Test PNG bytes:", len(png), "base64 chars:", len(b64))
+          code, res = post({"action": "e2e_upload_poster", "kolkata_date": DATE,
+                            "format": "portrait", "png_base64": b64})
+          print("HTTP:", code, "ok:", res.get("ok"))
+          if code != 200 or res.get("ok") is not True:
+              fail(f"e2e_upload_poster unexpected: HTTP {code} {res}")
+          url = res.get("url")
+          storage_path = res.get("storage_path")
+          if res.get("checksum") != checksum:
+              fail("upload checksum does not match the generated PNG")
+          if storage_path != f"noorapp-e2e-test/e2e/{DATE}/portrait.png":
+              fail(f"unexpected storage_path: {storage_path}")
+          if not isinstance(url, str) or "noorapp-e2e-test/e2e/" not in url:
+              fail("upload did not return an e2e signed URL")
+          print("storage_path:", storage_path, "checksum matches: True")
+
+          # -- Step 3: read back and verify the checksum -------------------------
+          print("--- Step 3: e2e_readback_poster ---")
+          code, res = post({"action": "e2e_readback_poster", "kolkata_date": DATE,
+                            "format": "portrait", "checksum": checksum})
+          print("HTTP:", code, "ok:", res.get("ok"),
+                "checksum_matches:", res.get("checksum_matches"))
+          if code != 200 or res.get("ok") is not True or res.get("checksum_matches") is not True:
+              fail(f"e2e_readback_poster unexpected: HTTP {code} {res}")
+
+          # -- Step 4: record the poster QC-passed on the planned row -------------
+          print("--- Step 4: set_poster ---")
+          code, res = post({"action": "set_poster", "kolkata_date": DATE,
+                            "poster_qc_status": "passed", "poster_url": url,
+                            "poster_storage_path": storage_path,
+                            "poster_checksum": checksum,
+                            "poster_scene_id": "e2e-test",
+                            "poster_asset_id": f"poster:{DATE}"})
+          print("HTTP:", code, "ok:", res.get("ok"), "deduped:", res.get("deduped"))
+          if code != 200 or res.get("ok") is not True:
+              fail(f"set_poster unexpected: HTTP {code} {res}")
+
+          # -- Step 5: publish_planned — expect the gate to HOLD ------------------
+          print("--- Step 5: publish_planned (gate must hold) ---")
+          code, res = post({"publish_planned": True})
+          print("HTTP:", code, "ok:", res.get("ok"), "reason:", res.get("reason"))
+          if res.get("ok") is True:
+              print("SAFETY FAILURE: publish_planned published the synthetic row.")
+              print("The 8-gate must hold non-Bukhari test content; a publish here means")
+              print("the gate did not catch it. Response:", res)
+              sys.exit(1)
+          if code == 409 and res.get("reason") == "gate_hold":
+              failed = res.get("failed") or []
+              print("Gate held. Failed validations:", failed)
+              if "source_reference_integrity" not in failed:
+                  fail(f"gate held, but NOT on source_reference_integrity: {failed}")
+              print("FULL E2E PASS: plan -> poster upload -> readback -> set_poster ->")
+              print("publish correctly HELD by the 8-gate (synthetic test hadith is not")
+              print("Sahih al-Bukhari, so it must never publish). Chain works, gate works.")
+              print("Nothing was published; no push was sent (push is stubbed).")
+              sys.exit(0)
+          fail(f"publish_planned unexpected: HTTP {code} {res}")
+          PYEOF
+          echo "Full E2E flow complete."
