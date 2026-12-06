@@ -1,0 +1,113 @@
+# Rehearsal E2E Test — daily-content-e2e dry run (manual)
+#
+# Calls the isolated rehearsal E2E function daily-content-e2e on the
+# REHEARSAL project (cazdbxxffvdnsdatjsrx) with {dry_run: true}.
+# dry_run plans everything, writes nothing, sends nothing.
+#
+# The function is the isolated E2E variant (verified from the deployed
+# source downloaded 2026-12-06): schema noorapp_e2e, test bucket
+# noorapp-e2e-test, push stubbed (202, no network), external network
+# disabled, Facebook disabled. Nothing touches production.
+#
+# Auth (both repository secrets, created by the owner):
+#   REHEARSAL_ANON_KEY - gateway JWT (the anon key satisfies
+#     verify_jwt) + apikey header.
+#   NOOR_E2E_TEST_KEY - the x-noor-e2e-key header the function gate
+#     requires; the same value is the function's CRON_SECRET alias.
+# NOOR_E2E_TEST_USER_ID is NOT used by the deployed function (the
+# guard is key-only, not identity-bound), so no test-user sign-in
+# and no test-user password are needed for this run.
+#
+# The secrets are masked with ::add-mask:: immediately and are NEVER
+# echoed, logged, or written to any file. They live only in shell
+# variables inside the single test step. The dry-run response (the
+# plan) IS logged — it contains no credentials.
+
+name: Rehearsal E2E Test — daily-content-e2e dry run (manual)
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: 'Type true to run the rehearsal E2E dry run'
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  e2e-dry-run:
+    runs-on: ubuntu-latest
+    env:
+      REHEARSAL_URL: https://cazdbxxffvdnsdatjsrx.supabase.co
+    steps:
+      - name: Validate inputs and secrets
+        run: |
+          if [ "${{ inputs.confirm }}" != "true" ]; then
+            echo "confirm must be true; aborting."
+            exit 1
+          fi
+          if [ -z "${{ secrets.REHEARSAL_ANON_KEY }}" ]; then
+            echo "REHEARSAL_ANON_KEY is not set as a repository secret."
+            exit 1
+          fi
+          if [ -z "${{ secrets.NOOR_E2E_TEST_KEY }}" ]; then
+            echo "NOOR_E2E_TEST_KEY is not set as a repository secret."
+            exit 1
+          fi
+          echo "Inputs validated; both secrets are present (values never shown)."
+
+      - name: E2E dry run (rehearsal, isolated)
+        env:
+          REHEARSAL_ANON_KEY: ${{ secrets.REHEARSAL_ANON_KEY }}
+          NOOR_E2E_TEST_KEY: ${{ secrets.NOOR_E2E_TEST_KEY }}
+        run: |
+          set -euo pipefail
+          echo "::add-mask::$REHEARSAL_ANON_KEY"
+          echo "::add-mask::$NOOR_E2E_TEST_KEY"
+          RESP=$(curl -s --max-time 120 -w '\n%{http_code}' -X POST "$REHEARSAL_URL/functions/v1/daily-content-e2e" \
+            -H 'Content-Type: application/json' \
+            -H "Authorization: Bearer $REHEARSAL_ANON_KEY" \
+            -H "apikey: $REHEARSAL_ANON_KEY" \
+            -H "x-noor-e2e-key: $NOOR_E2E_TEST_KEY" \
+            -d '{"dry_run": true}')
+          CODE="${RESP##*$'\n'}"
+          BODY="${RESP%$'\n'*}"
+          echo "HTTP status: $CODE"
+          if [ "$CODE" = "401" ]; then
+            echo "Unauthorised (401): the x-noor-e2e-key does not match NOOR_E2E_TEST_KEY, or the gateway JWT was rejected."
+            exit 1
+          fi
+          [ "$CODE" = "200" ] || { echo "Unexpected HTTP status $CODE. Body: $BODY"; exit 1; }
+          echo "$BODY" | python3 -c "
+          import json, sys
+          d = json.load(sys.stdin)
+          assert d.get('ok') is True, 'ok is not true: %s' % d
+          assert d.get('dry_run') is True, 'dry_run is not true: %s' % d
+          plan = d.get('plan') or {}
+          hadith = plan.get('hadith')
+          cards = plan.get('cards') or []
+          ctx = plan.get('context')
+          diag = plan.get('diagnostics') or {}
+          print('Plan source:', plan.get('source'))
+          print('Hadith present:', bool(hadith))
+          print('Hadith empty reason:', plan.get('hadithEmptyReason'))
+          print('Cards count:', len(cards))
+          print('Context present:', bool(ctx))
+          print('Hadith pool:', diag.get('hadithPool'), 'eligible:', diag.get('hadithEligible'))
+          print('Dua pool:', diag.get('duaPool'), 'eligible:', diag.get('duaEligible'))
+          if not hadith:
+              print('DRY RUN INCOMPLETE: plan has no hadith - the isolated noorapp_e2e schema likely has no seeded data.')
+              print('The function answered correctly; the plan failed closed for lack of data.')
+              sys.exit(1)
+          if not cards:
+              print('DRY RUN INCOMPLETE: plan has no content cards.')
+              sys.exit(1)
+          print('E2E DRY RUN PASS: plan complete, nothing written, nothing sent.')
+          "
+          echo "--- Full dry-run response (plan only, no credentials) ---"
+          echo "$BODY" | head -c 8000
+          echo ""
+          echo "Dry run complete. No publication, no notification, no cron."
