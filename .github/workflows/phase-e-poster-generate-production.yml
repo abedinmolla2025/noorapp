@@ -614,8 +614,26 @@ jobs:
           # NOT publish: the row stays planned until the publish
           # workflow (dispatched below) calls publish_planned. So the
           # assertion here is planned + QC-passed, not published.
+          # The read MUST use the admin token: anon RLS cannot see a
+          # planned row (only published rows), so the anon read
+          # returns [] and the assertion fails even though set_poster
+          # succeeded. (2026-12-07 production run 47692584379: render
+          # + upload + set_poster all succeeded, verify failed on the
+          # anon read; the row was finalized and published fine.)
+          TOKEN_RESP=$(curl -s --max-time 30 -X POST "$PROD_URL/auth/v1/token?grant_type=password" \
+            -H "apikey: $PROD_ANON_KEY" -H "Content-Type: application/json" \
+            -d "{\"email\": \"$PROD_ADMIN_EMAIL\", \"password\": \"$PROD_ADMIN_PASSWORD\"}")
+          ADMIN_TOKEN=$(echo "$TOKEN_RESP" | python3 -c "
+          import json, sys
+          print(json.load(sys.stdin).get('access_token') or '')
+          ")
+          if [ -z "$ADMIN_TOKEN" ]; then
+            echo "Admin sign-in failed for the verify read."
+            exit 1
+          fi
+          echo "::add-mask::$ADMIN_TOKEN"
           curl -s --max-time 30 "$PROD_URL/rest/v1/daily_content_publications?kolkata_date=eq.$DATE&select=kolkata_date,status,poster_asset_id,poster_storage_path,poster_url,poster_urls,poster_checksum,poster_scene_id,poster_qc_status,poster_generated_at" \
-            -H "apikey: $PROD_ANON_KEY" -H "Authorization: Bearer $PROD_ANON_KEY" \
+            -H "apikey: $PROD_ANON_KEY" -H "Authorization: Bearer $ADMIN_TOKEN" \
             | python3 -c "
           import json, sys
           rows = json.load(sys.stdin)
