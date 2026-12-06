@@ -1,0 +1,165 @@
+# Rehearsal VAPID keys — generate a fresh pair and set it (manual)
+#
+# The 2026-12-06 rehearsal push failure was VERIFIED as missing VAPID
+# keys in the rehearsal project (noorapp-restore-test). The production
+# key pair is unrecoverable (Supabase never shows secret values, and no
+# copy exists in the repo or workspace), so a NEW pair is generated here
+# for REHEARSAL ONLY.
+#
+# What this workflow does (rehearsal project cazdbxxffvdnsdatjsrx only):
+#   1. Generates an EC P-256 VAPID key pair with OpenSSL inside the
+#      runner (private = 32-byte scalar, public = 65-byte uncompressed
+#      point, both base64url without padding, RFC 8292).
+#   2. Sets WEBPUSH_VAPID_PUBLIC_KEY and WEBPUSH_VAPID_PRIVATE_KEY as
+#      Edge Function secrets via the Supabase Management API, using the
+#      owner-created repo secret SUPABASE_ACCESS_TOKEN.
+#   3. Verifies by listing secret NAMES only.
+#   4. Lists deployed Edge Function names (to check whether
+#      webpush-public-key is deployed on rehearsal).
+#
+# What it NEVER does:
+#   - never targets production (the project ref is a literal; no input
+#     can change it); never touches code, config, database rows, or any
+#     other secret; never sends a push, retry, or test notification;
+#   - NEVER prints a key value: both values are masked with
+#     ::add-mask:: immediately, the create-secret response body is never
+#     printed (it may echo values), and the secrets-list response is
+#     reduced to names only before printing. Only HTTP statuses and
+#     names appear in the log.
+#   - the private key PEM is deleted from the runner at the end
+#     (the runner VM is discarded anyway).
+#
+# NOTE: setting the secrets alone does not change the running function:
+# the daily-content function MUST be redeployed afterwards for the new
+# secrets to take effect (separate step, existing deploy workflow).
+# NOTE: the 9 old device tokens were created under production's VAPID
+# key, so they will fail at the provider (401/403 -> disabled) once
+# sends resume — expected and harmless in rehearsal. Delivery
+# verification needs a FRESH subscription created under the new key.
+
+name: Rehearsal VAPID keys — generate and set (manual)
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: 'Type true to generate a new VAPID pair and set it in REHEARSAL only'
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  vapid-keys:
+    runs-on: ubuntu-latest
+    env:
+      PROJECT_REF: cazdbxxffvdnsdatjsrx
+    steps:
+      - name: Validate inputs and secrets
+        run: |
+          if [ "${{ inputs.confirm }}" != "true" ]; then
+            echo "confirm must be true; aborting."
+            exit 1
+          fi
+          if [ -z "${{ secrets.SUPABASE_ACCESS_TOKEN }}" ]; then
+            echo "SUPABASE_ACCESS_TOKEN is not set as a repository secret."
+            exit 1
+          fi
+          echo "Inputs validated; secret is present (value never shown)."
+
+      - name: Generate VAPID pair and set rehearsal secrets (values never printed)
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+        run: |
+          set -euo pipefail
+          echo "::add-mask::$SUPABASE_ACCESS_TOKEN"
+          python3 - <<'PYEOF'
+          import base64, json, os, re, subprocess, sys, urllib.request, urllib.error
+
+          REF = os.environ["PROJECT_REF"]
+          TOKEN = os.environ["SUPABASE_ACCESS_TOKEN"]
+          API = f"https://api.supabase.com/v1/projects/{REF}"
+
+          def req(method, path, body=None):
+              data = json.dumps(body).encode() if body is not None else None
+              r = urllib.request.Request(
+                  API + path, data=data, method=method,
+                  headers={"Content-Type": "application/json",
+                           "Authorization": "Bearer " + TOKEN},
+              )
+              try:
+                  with urllib.request.urlopen(r, timeout=60) as resp:
+                      return resp.status, resp.read()
+              except urllib.error.HTTPError as e:
+                  return e.code, e.read()
+
+          # 1. Generate EC P-256 key with OpenSSL; parse priv/pub hex.
+          subprocess.run(["openssl", "ecparam", "-genkey", "-name", "prime256v1",
+                          "-noout", "-out", "/tmp/vapid.pem"], check=True)
+          text = subprocess.run(["openssl", "ec", "-in", "/tmp/vapid.pem",
+                                 "-text", "-noout"],
+                                check=True, capture_output=True, text=True).stdout
+          def hex_field(label):
+              m = re.search(label + r":\s*\n((?:\s*[0-9a-f]{2}:[0-9a-f]{2}.*\n?)+)",
+                            text, re.IGNORECASE)
+              if not m:
+                  raise SystemExit(f"could not parse {label} from openssl output")
+              return bytes.fromhex(m.group(1).replace(":", "").replace(" ", "")
+                                   .replace("\n", ""))
+          priv = hex_field("priv")
+          pub = hex_field("pub")
+          if len(priv) != 32 or len(pub) != 65 or pub[0] != 0x04:
+              raise SystemExit(f"bad key lengths: priv={len(priv)} pub={len(pub)}")
+          b64u = lambda b: base64.urlsafe_b64encode(b).rstrip(b"=").decode()
+          pub_b64, priv_b64 = b64u(pub), b64u(priv)
+          print("Generated VAPID pair: priv bytes=32 pub bytes=65 (values never shown).")
+          # Mask both values so they can never leak via an error message.
+          print(f"::add-mask::{pub_b64}")
+          print(f"::add-mask::{priv_b64}")
+
+          # 2. Set both secrets. The response body is NEVER printed.
+          payload = [{"name": "WEBPUSH_VAPID_PUBLIC_KEY", "value": pub_b64},
+                     {"name": "WEBPUSH_VAPID_PRIVATE_KEY", "value": priv_b64}]
+          code, _ = req("POST", "/secrets", payload)
+          print("POST /secrets HTTP:", code)
+          if code == 409:
+              print("Secrets exist already; deleting then re-creating.")
+              code, _ = req("DELETE", "/secrets",
+                            ["WEBPUSH_VAPID_PUBLIC_KEY", "WEBPUSH_VAPID_PRIVATE_KEY"])
+              print("DELETE /secrets HTTP:", code)
+              code, _ = req("POST", "/secrets", payload)
+              print("POST /secrets (retry) HTTP:", code)
+          if code not in (200, 201):
+              print("FAILED to set VAPID secrets. No values were printed.")
+              sys.exit(1)
+          print("VAPID secrets set in rehearsal.")
+
+          # 3. Verify by names only.
+          code, body = req("GET", "/secrets")
+          print("GET /secrets HTTP:", code)
+          if code == 200:
+              names = [s.get("name") for s in json.loads(body.decode())]
+              print("Secret names present:", sorted(names))
+              for n in ("WEBPUSH_VAPID_PUBLIC_KEY", "WEBPUSH_VAPID_PRIVATE_KEY"):
+                  if n not in names:
+                      print("MISSING secret name:", n)
+                      sys.exit(1)
+          else:
+              print("Could not list secrets to verify (names check skipped).")
+
+          # 4. List deployed Edge Function names (names only).
+          code, body = req("GET", "/functions")
+          print("GET /functions HTTP:", code)
+          if code == 200:
+              fns = json.loads(body.decode())
+              items = fns if isinstance(fns, list) else fns.get("functions", [])
+              print("Deployed functions:", sorted(str(f.get("name")) for f in items))
+          else:
+              print("Could not list functions (check skipped).")
+
+          # 5. Clean up the PEM.
+          subprocess.run(["rm", "-f", "/tmp/vapid.pem"], check=False)
+          print("Done. Next step: redeploy daily-content to rehearsal.")
+          PYEOF
