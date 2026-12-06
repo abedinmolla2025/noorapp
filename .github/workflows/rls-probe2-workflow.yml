@@ -1,0 +1,112 @@
+# Rehearsal device_push_tokens schema disambiguation — read-only (manual)
+#
+# Follow-up to the RLS probe (run 47691542365). That probe found the
+# INSERT policy "Public can register push tokens" (roles public, WITH
+# CHECK any anon insert with platform web / token 20-4096 chars /
+# device_id 8-128 chars / user_id null should pass) — yet a dummy anon
+# upsert satisfying all of it failed with 42501 RLS violation. AND its
+# Q2/Q3 returned every row TWICE, meaning device_push_tokens exists in
+# TWO schemas. This probe names the schemas so the policy can be
+# attributed to the right table. Still SELECT-only, rehearsal-only
+# (cazdbxxffvdnsdatjsrx), Management API SQL endpoint, repo secret
+# SUPABASE_ACCESS_TOKEN. Never selects the token column.
+#
+# Queries (all read-only):
+#   Q0  SELECT 1 — endpoint probe.
+#   Q1  Policies on device_push_tokens WITH schemaname.
+#   Q2  Every device_push_tokens table by schema + RLS enabled flag.
+#   Q3  Row counts per schema (which table holds the 9+ tokens).
+
+name: Rehearsal RLS Probe 2 — schema disambiguation (manual)
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: 'Type true to run the read-only probe'
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  rls-probe2:
+    runs-on: ubuntu-latest
+    env:
+      PROJECT_REF: cazdbxxffvdnsdatjsrx
+    steps:
+      - name: Validate inputs and secrets
+        run: |
+          if [ "${{ inputs.confirm }}" != "true" ]; then
+            echo "confirm must be true; aborting."
+            exit 1
+          fi
+          if [ -z "${{ secrets.SUPABASE_ACCESS_TOKEN }}" ]; then
+            echo "SUPABASE_ACCESS_TOKEN is not set as a repository secret."
+            exit 1
+          fi
+          echo "Inputs validated; secret is present (value never shown)."
+
+      - name: Read-only probe 2 (rehearsal, SELECT only)
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+        run: |
+          set -euo pipefail
+          echo "::add-mask::$SUPABASE_ACCESS_TOKEN"
+          python3 - <<'PYEOF'
+          import json, os, sys, urllib.request, urllib.error
+
+          REF = os.environ["PROJECT_REF"]
+          TOKEN = os.environ["SUPABASE_ACCESS_TOKEN"]
+          URL = f"https://api.supabase.com/v1/projects/{REF}/database/query"
+
+          def sql(query):
+              req = urllib.request.Request(
+                  URL,
+                  data=json.dumps({"query": query}).encode(),
+                  headers={
+                      "Content-Type": "application/json",
+                      "Authorization": "Bearer " + TOKEN,
+                  },
+                  method="POST",
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=60) as r:
+                      return r.status, json.loads(r.read().decode())
+              except urllib.error.HTTPError as e:
+                  return e.code, {"error": e.read().decode()[:300]}
+
+          def show(title, query):
+              print(f"--- {title} ---")
+              code, res = sql(query)
+              print("HTTP:", code)
+              if code not in (200, 201):
+                  print("FAILED:", json.dumps(res)[:500])
+                  return None
+              print(json.dumps(res, ensure_ascii=False, indent=1)[:6000])
+              return res
+
+          r = show("Q0 endpoint probe (SELECT 1)", "SELECT 1 AS probe;")
+          if r is None:
+              print("PROBE BLOCKED: the Management API SQL endpoint did not answer.")
+              sys.exit(1)
+
+          show("Q1 policies with schemaname",
+               "SELECT schemaname, tablename, policyname, cmd, roles "
+               "FROM pg_policies WHERE tablename = 'device_push_tokens' "
+               "ORDER BY schemaname, cmd, policyname;")
+
+          show("Q2 device_push_tokens tables by schema",
+               "SELECT n.nspname AS schema_name, c.relname, c.relrowsecurity AS rls_enabled "
+               "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+               "WHERE c.relname = 'device_push_tokens' ORDER BY n.nspname;")
+
+          show("Q3 row counts per schema (no token values)",
+               "SELECT 'public' AS schema_name, count(*) AS rows FROM public.device_push_tokens "
+               "UNION ALL "
+               "SELECT 'noorapp_e2e', count(*) FROM noorapp_e2e.device_push_tokens;")
+
+          print("Read-only probe complete. Nothing was written, sent, or changed.")
+          PYEOF
