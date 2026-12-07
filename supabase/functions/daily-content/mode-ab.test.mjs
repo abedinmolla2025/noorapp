@@ -176,7 +176,7 @@ const todayKolkata = () => {
   return `${get("year")}-${get("month")}-${get("day")}`;
 };
 
-const hadithRow = (over = {}) => ({ id: "h1", book_key: "bukhari", chapter_id: 1, hadith_number: 1, arabic: "ARABIC-H", bengali: "BENGALI-H", ...over });
+const hadithRow = (over = {}) => ({ id: "h1", book_key: "bukhari", chapter_id: 1, hadith_number: 1, arabic: "ARABIC-H", bengali: "BENGALI-H", slug: "bukhari-1-1", topic_bn: "দৈনন্দিন জীবন", lessons_bn: ["দৈনন্দিন জীবনে সৎ থাকতে হবে।"], ...over });
 const duaRow = (slug, over = {}) => ({
   id: `dua-${slug}`, slug, title: `TITLE-${slug}`, title_en: null,
   content: `BENGALI-${slug}`, content_arabic: `ARABIC-${slug}`,
@@ -188,12 +188,25 @@ const token = (id, deviceId) => ({
   platform: "web", enabled: true, device_id: deviceId,
 });
 const pushPayload = () => ({
-  title: "TITLE", body: "BODY", deep_link: "/hadith",
+  // Push Notification Engine (Phase B): the fixture push must be a
+  // real, gate-passing push (Bengali title 3-12 words, complete body,
+  // known primary_topic, hadith-specific deep link). The live hadith
+  // h1 has slug "bukhari-1-1" and topic_bn "দৈনন্দিন জীবন" (see
+  // hadithRow). A stub title/body would fail the edge gate's V6 and
+  // hold every publish-path test that uses this fixture. The
+  // primary_topic "intentions" matches the chapter-1 classification
+  // and the "intention-sunrise" scene used below.
+  title: "দৈনন্দিন জীবনে সৎ থাকার শিক্ষা", body: "দৈনন্দিন জীবনে সৎ থাকতে হবে।",
+  deep_link: "/hadith/h/bukhari-1-1", primary_topic: "intentions",
   icon: "https://www.noorapp.in/notification-icon.png",
   badge: "https://www.noorapp.in/badge-icon.png", image_url: null,
 });
 const posterUrlFor = (date) =>
   `http://stub/storage/v1/object/public/daily-content-posters/${date}/portrait.png`;
+// Push Notification Engine (Phase B, D1): the push image is the topic
+// thumbnail, not the full poster.
+const thumbnailUrlFor = (date) =>
+  `http://stub/storage/v1/object/public/daily-content-posters/${date}/thumbnail.jpg`;
 const plannedRow = (over = {}) => ({
   id: "pub-planned", kolkata_date: todayKolkata(), status: "planned",
   hadith_ref: "hadith:h1", hadith_source_line: "Sahih al-Bukhari, Hadith 1",
@@ -206,11 +219,11 @@ const plannedRow = (over = {}) => ({
   cards: [{ kind: "hadith", recordRef: "hadith:h1", arabic: "ARABIC-H", bengali: "BENGALI-H", sourceLine: "Sahih al-Bukhari, Hadith 1" }],
   push: pushPayload(), hadith_cycle: 1, card_cycle: 1,
   error: null, poster_qc_status: "passed", poster_url: posterUrlFor(todayKolkata()),
-  poster_urls: { portrait: posterUrlFor(todayKolkata()) },
+  poster_urls: { portrait: posterUrlFor(todayKolkata()), thumbnail: thumbnailUrlFor(todayKolkata()) },
   poster_asset_id: `poster:${todayKolkata()}`,
   poster_storage_path: `daily-content-posters/${todayKolkata()}/portrait.png`,
   poster_checksum: "a".repeat(64),
-  poster_checksums: { portrait: "a".repeat(64) },
+  poster_checksums: { portrait: "a".repeat(64), thumbnail: "b".repeat(64) },
   poster_scene_id: "intention-sunrise",
   poster_generated_at: `${todayKolkata()}T02:00:00.000Z`,
   ...over,
@@ -596,7 +609,9 @@ const pendingRun = (over = {}) => runRow({
     assert.equal(res.json.delivery.sent, 1);
     assert.equal(svc.tables.daily_content_publications[0].status, "published");
     assert.equal(calls.length, 1);
-    assert.ok(calls[0].payload.includes(posterUrlFor(todayKolkata())), "first send carries the finalized poster image");
+    // Push Notification Engine (Phase B, D1): the push image is the
+    // topic thumbnail, not the full poster.
+    assert.ok(calls[0].payload.includes(thumbnailUrlFor(todayKolkata())), "first send carries the topic thumbnail");
   });
 
   rmSync(stageDir, { recursive: true, force: true });
@@ -856,8 +871,10 @@ const pendingRun = (over = {}) => runRow({
       assert.equal(res.json.channels.website, "published");
       assert.equal(res.json.channels.facebook, "queued");
       assert.equal(graphCalls.length, 0, "Mode B queues with zero Graph calls");
-      assert.equal(calls.length, 1, "the website push still went out with the poster image");
-      assert.ok(calls[0].payload.includes(posterUrlFor(todayKolkata())));
+      assert.equal(calls.length, 1, "the website push still went out with the thumbnail");
+      // Push Notification Engine (Phase B, D1): the push image is the
+      // topic thumbnail, not the full poster.
+      assert.ok(calls[0].payload.includes(thumbnailUrlFor(todayKolkata())));
       assert.equal(svc.tables.daily_content_facebook_posts.length, 1);
       assert.equal(svc.tables.daily_content_facebook_posts[0].status, "pending");
     } finally { restoreFetch(); }

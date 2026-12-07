@@ -33,6 +33,8 @@ const notifications = [];
 const openedWindows = [];
 const focusedClients = [];
 const navigatedClients = [];
+const beacons = [];
+const fetches = [];
 const listeners = {};
 const sandboxSelf = {
   skipWaitingCalled: false,
@@ -60,6 +62,21 @@ const sandbox = {
   self: sandboxSelf,
   caches: { keys: async () => [], delete: async () => true },
   console,
+  // Push Notification Engine (Phase B): the beacon path uses
+  // navigator.sendBeacon (else fetch keepalive) and Blob. The
+  // sandbox has no indexedDB, so readDeviceId() resolves null
+  // (the event is still recorded, as an anonymous interaction).
+  Blob,
+  navigator: {
+    sendBeacon: (url, blob) => {
+      beacons.push({ url, blob });
+      return true;
+    },
+  },
+  fetch: async (url, init) => {
+    fetches.push({ url, init });
+    return { ok: true };
+  },
 };
 vm.createContext(sandbox);
 vm.runInContext(readFileSync(path.join(root, "public/sw.js"), "utf8"), sandbox);
@@ -76,11 +93,11 @@ const firePush = async (payload) => {
   await Promise.all(waited);
 };
 
-const fireClick = async (deepLink, clients) => {
+const fireClick = async (deepLink, clients, data = {}) => {
   sandboxSelf.clientsList = clients;
   const waited = [];
   const event = {
-    notification: { close: () => {}, data: { deepLink } },
+    notification: { close: () => {}, data: { deepLink, ...data } },
     waitUntil: (p) => {
       waited.push(p);
     },
@@ -88,6 +105,21 @@ const fireClick = async (deepLink, clients) => {
   listeners.notificationclick(event);
   await Promise.all(waited);
 };
+
+const fireClose = async (data = {}) => {
+  const waited = [];
+  const event = {
+    notification: { close: () => {}, data },
+    waitUntil: (p) => {
+      waited.push(p);
+    },
+  };
+  listeners.notificationclose(event);
+  await Promise.all(waited);
+};
+
+// The beacon body is a Blob; read it back as JSON for assertions.
+const beaconPayload = async (beacon) => JSON.parse(await beacon.blob.text());
 
 await t("sw: install calls skipWaiting", async () => {
   listeners.install({});
@@ -153,6 +185,87 @@ await t("sw: notificationclick with no open client opens the deep link", async (
   openedWindows.length = 0;
   await fireClick("/hadith/sahih-bukhari/bangla", []);
   assert.deepEqual(openedWindows, ["/hadith/sahih-bukhari/bangla"]);
+});
+
+// ---- Push Notification Engine (Phase B): CTR beacons ----
+
+const PUB_ID = "11111111-2222-3333-4444-555555555555";
+const EVENT_URL = "https://llicfiepatzgllmjhzbw.supabase.co/functions/v1/daily-content";
+
+await t("sw: push with publication_id/event_url passes them through in notification data", async () => {
+  notifications.length = 0;
+  await firePush({
+    title: "TITLE-TEST",
+    body: "BODY-TEST",
+    deep_link: "/hadith/h/bukhari-74-5624",
+    publication_id: PUB_ID,
+    event_url: EVENT_URL,
+  });
+  assert.equal(notifications.length, 1);
+  assert.equal(notifications[0].options.data.publicationId, PUB_ID);
+  assert.equal(notifications[0].options.data.eventUrl, EVENT_URL);
+  assert.equal(notifications[0].options.data.deepLink, "/hadith/h/bukhari-74-5624");
+});
+
+await t("sw: notificationclick sends a click beacon and still navigates", async () => {
+  beacons.length = 0;
+  fetches.length = 0;
+  openedWindows.length = 0;
+  await fireClick("/hadith/h/bukhari-74-5624", [], { publicationId: PUB_ID, eventUrl: EVENT_URL });
+  assert.deepEqual(openedWindows, ["/hadith/h/bukhari-74-5624"], "navigation still happens");
+  assert.equal(beacons.length, 1, "one click beacon is sent");
+  assert.equal(beacons[0].url, EVENT_URL);
+  const payload = await beaconPayload(beacons[0]);
+  assert.equal(payload.action, "record_notification_event");
+  assert.equal(payload.publication_id, PUB_ID);
+  assert.equal(payload.event_type, "click");
+  assert.equal(payload.deep_link, "/hadith/h/bukhari-74-5624");
+  assert.equal(payload.device_id, null, "no IndexedDB in the sandbox, so the event is anonymous");
+  assert.equal(fetches.length, 0, "sendBeacon succeeded, so no fetch fallback");
+});
+
+await t("sw: notificationclose sends a dismiss beacon", async () => {
+  beacons.length = 0;
+  fetches.length = 0;
+  await fireClose({ deepLink: "/hadith/h/bukhari-74-5624", publicationId: PUB_ID, eventUrl: EVENT_URL });
+  assert.equal(beacons.length, 1, "one dismiss beacon is sent");
+  const payload = await beaconPayload(beacons[0]);
+  assert.equal(payload.action, "record_notification_event");
+  assert.equal(payload.publication_id, PUB_ID);
+  assert.equal(payload.event_type, "dismiss");
+  assert.equal(payload.deep_link, "/hadith/h/bukhari-74-5624");
+});
+
+await t("sw: click/close without publication_id sends no beacon but still navigates", async () => {
+  beacons.length = 0;
+  fetches.length = 0;
+  openedWindows.length = 0;
+  await fireClick("/hadith/h/bukhari-74-5624", []);
+  assert.deepEqual(openedWindows, ["/hadith/h/bukhari-74-5624"]);
+  assert.equal(beacons.length, 0, "no publication id, so no beacon");
+  await fireClose({ deepLink: "/hadith/h/bukhari-74-5624" });
+  assert.equal(beacons.length, 0, "no publication id, so no dismiss beacon");
+  assert.equal(fetches.length, 0);
+});
+
+await t("sw: sendBeacon unavailable falls back to fetch with keepalive", async () => {
+  beacons.length = 0;
+  fetches.length = 0;
+  const realSendBeacon = sandbox.navigator.sendBeacon;
+  sandbox.navigator.sendBeacon = undefined;
+  try {
+    await fireClose({ deepLink: "/hadith/h/bukhari-74-5624", publicationId: PUB_ID, eventUrl: EVENT_URL });
+  } finally {
+    sandbox.navigator.sendBeacon = realSendBeacon;
+  }
+  assert.equal(beacons.length, 0, "sendBeacon was unavailable");
+  assert.equal(fetches.length, 1, "one fetch fallback");
+  assert.equal(fetches[0].url, EVENT_URL);
+  assert.equal(fetches[0].init.method, "POST");
+  assert.equal(fetches[0].init.keepalive, true, "the fetch must not delay the navigation");
+  const payload = JSON.parse(fetches[0].init.body);
+  assert.equal(payload.event_type, "dismiss");
+  assert.equal(payload.publication_id, PUB_ID);
 });
 
 console.log(`sw tests: ${n} passed`);

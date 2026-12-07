@@ -114,6 +114,9 @@ function makeSvc(seed = {}) {
     daily_content_deliveries: seed.deliveries ?? [],
     device_push_tokens: seed.tokens ?? [],
     daily_content_preferences: seed.prefs ?? [],
+    // Push Notification Engine (Phase B): the notification events
+    // table (CTR) the record_notification_event action writes.
+    daily_content_notification_events: seed.events ?? [],
     hadiths: seed.hadiths ?? [],
     admin_content: seed.duas ?? [],
     daily_content_recommendations: seed.recommendations ?? [],
@@ -413,6 +416,13 @@ const hadithRow = (over = {}) => ({
   hadith_number: 1,
   arabic: "ARABIC-H",
   bengali: "BENGALI-H",
+  // Push Notification Engine (Phase B): a real hadith row carries a
+  // slug (the deep link is /hadith/h/<slug>), a topic_bn and
+  // lessons_bn (the push title/body are grounded in them). Without
+  // a slug the gate's V6 deep-link check fails the row closed.
+  slug: "bukhari-1-1",
+  topic_bn: "দৈনন্দিন জীবন",
+  lessons_bn: ["দৈনন্দিন জীবনে সৎ থাকতে হবে।"],
   ...over,
 });
 const duaRow = (slug, over = {}) => ({
@@ -524,9 +534,17 @@ async function publishViaSplitFlow() {
 // (Moved up from the Phase 3 section with posterBody: the H2 tests
 // above need plannedRow() before that section is evaluated.)
 const plannedPush = () => ({
-  title: "T",
-  body: "B",
-  deep_link: "/hadith",
+  // Push Notification Engine (Phase B): the fixture push must be a
+  // real, gate-passing push (Bengali title 3-12 words, complete body,
+  // known primary_topic, hadith-specific deep link). The live hadith
+  // h1 has slug "bukhari-1-1" and topic_bn "দৈনন্দিন জীবন" (see
+  // hadithRow), so the title contains that topic text and the deep
+  // link is its detail page. A stub title/body would fail V6 and
+  // hold every publish-path test that uses this fixture.
+  title: "দৈনন্দিন জীবনে সৎ থাকার শিক্ষা",
+  body: "দৈনন্দিন জীবনে সৎ থাকতে হবে।",
+  deep_link: "/hadith/h/bukhari-1-1",
+  primary_topic: "intentions",
   icon: "https://www.noorapp.in/notification-icon.png",
   badge: "https://www.noorapp.in/badge-icon.png",
   image_url: null,
@@ -2724,7 +2742,10 @@ await t("edge Phase 3: set_poster finalizes onto a planned row", async () => {
   assert.equal(pub.poster_asset_id, `poster:${TODAY}`);
   assert.equal(pub.poster_qc_status, "passed");
   assert.equal(pub.poster_scene_id, "intention-sunrise");
-  assert.equal(pub.push.image_url, posterUrlFor(TODAY));
+  // Push Notification Engine (Phase B, D1): the push image is the
+  // topic thumbnail, not the full poster. This fixture has no
+  // thumbnail, so the push is Text Only (image_url null).
+  assert.equal(pub.push.image_url, null);
 });
 
 // ---- Adaptive multi-page (owner brief 2026-11-22): page keys in the
@@ -2762,8 +2783,10 @@ await t("edge adaptive: set_poster accepts page-2/3 keys in the poster maps", as
   assert.equal(pub.poster_url, posterUrlFor(TODAY));
   assert.equal(pub.poster_urls["portrait-p2"], posterPageUrlFor(TODAY, "portrait", 2));
   assert.equal(pub.poster_checksums["portrait-p3"], "c".repeat(64));
-  // The push still carries page 1 (the singular poster_url).
-  assert.equal(pub.push.image_url, posterUrlFor(TODAY));
+  // Push Notification Engine (Phase B, D1): the push image is the
+  // topic thumbnail, not the full poster — and this fixture has no
+  // thumbnail, so the push is Text Only (image_url null).
+  assert.equal(pub.push.image_url, null);
 });
 
 await t("edge adaptive: set_poster refuses a page-2 URL as the singular poster_url", async () => {
@@ -2792,7 +2815,7 @@ await t("edge adaptive: set_poster refuses a page-4 key (over the 3-page cap)", 
   assert.equal(res.json.ok, false);
 });
 
-await t("edge adaptive: multi-page set still publishes with the page-1 image", async () => {
+await t("edge adaptive: multi-page set still publishes (Text Only without a thumbnail)", async () => {
   const svc = makeSvc({
     settings: [{ enabled: true }],
     // The 8-gate verifies the stored card against the live hadith row
@@ -2822,7 +2845,10 @@ await t("edge adaptive: multi-page set still publishes with the page-1 image", a
   const pub = await callEdge({ publish_planned: true });
   assert.equal(pub.json.ok, true);
   assert.equal(pub.json.delivery.sent, 1);
-  assert.equal(JSON.parse(calls[0].payload).image_url, posterUrlFor(TODAY));
+  // Push Notification Engine (Phase B, D1): the push image is the
+  // topic thumbnail, not the full poster. This fixture has no
+  // thumbnail, so the sent payload is Text Only (image_url null).
+  assert.equal(JSON.parse(calls[0].payload).image_url, null);
   assert.equal(svc.tables.daily_content_publications[0].status, "published");
 });
 
@@ -2873,7 +2899,7 @@ await t("edge Phase 3: publish_planned refuses a failed poster", async () => {
   assert.equal(calls.length, 0);
 });
 
-await t("edge Phase 3: full split flow — plan_only, set_poster, publish_planned sends with the image", async () => {
+await t("edge Phase 3: full split flow — plan_only, set_poster, publish_planned sends (Text Only, no thumbnail)", async () => {
   const svc = makeSvc({
     settings: [{ enabled: true }],
     hadiths: [hadithRow()],
@@ -2897,8 +2923,11 @@ await t("edge Phase 3: full split flow — plan_only, set_poster, publish_planne
   assert.equal(row.recipients_sent, 2);
   assert.equal(row.poster_qc_status, "passed");
   assert.equal(calls.length, 2);
-  assert.equal(JSON.parse(calls[0].payload).image_url, posterUrlFor(TODAY));
-  assert.equal(JSON.parse(calls[1].payload).image_url, posterUrlFor(TODAY));
+  // Push Notification Engine (Phase B, D1): the push image is the
+  // topic thumbnail, not the full poster. This fixture has no
+  // thumbnail, so both sends are Text Only (image_url null).
+  assert.equal(JSON.parse(calls[0].payload).image_url, null);
+  assert.equal(JSON.parse(calls[1].payload).image_url, null);
   assert.equal(svc.tables.daily_content_deliveries.filter((d) => d.status === "sent").length, 2);
   // A second publish_planned dedupes — no double-publish, no extra send.
   const again = await callEdge({ publish_planned: true });
@@ -3010,8 +3039,10 @@ await t("edge Phase 8: publish_planned with all push sends failing still publish
   assert.equal(row.recipients_sent, 0);
   assert.equal(row.recipients_failed, 2);
   assert.equal(calls.length, 2);
-  assert.equal(JSON.parse(calls[0].payload).image_url, posterUrlFor(TODAY));
-  assert.equal(JSON.parse(calls[1].payload).image_url, posterUrlFor(TODAY));
+  // Push Notification Engine (Phase B, D1): no thumbnail in this
+  // fixture, so the attempted sends are Text Only (image_url null).
+  assert.equal(JSON.parse(calls[0].payload).image_url, null);
+  assert.equal(JSON.parse(calls[1].payload).image_url, null);
   const deliveries = svc.tables.daily_content_deliveries;
   assert.equal(deliveries.length, 2);
   assert.equal(deliveries.filter((d) => d.status === "retryable").length, 2);
@@ -3474,8 +3505,10 @@ await t("edge conversion: split flow after the bare call publishes WITH the imag
   assert.equal(pub.json.delivery.sent, 2);
   assert.equal(svc.tables.daily_content_publications[0].status, "published");
   assert.equal(calls.length, 2);
-  assert.equal(JSON.parse(calls[0].payload).image_url, posterUrlFor(TODAY));
-  assert.equal(JSON.parse(calls[1].payload).image_url, posterUrlFor(TODAY));
+  // Push Notification Engine (Phase B, D1): no thumbnail in this
+  // fixture, so the sends are Text Only (image_url null).
+  assert.equal(JSON.parse(calls[0].payload).image_url, null);
+  assert.equal(JSON.parse(calls[1].payload).image_url, null);
   // A second publish dedupes — nothing is sent twice.
   const again = await callEdge({ publish_planned: true });
   assert.equal(again.json.deduped, true);
@@ -3499,9 +3532,14 @@ await t("edge gate: parity — lib gate and edge gate agree exactly on identical
     hadithRef: "hadith:h1",
     hadithSourceLine: "Sahih al-Bukhari, Hadith 1",
     cards: [{ kind: "hadith", recordRef: "hadith:h1", arabic: "ARABIC-H", bengali: "BENGALI-H", sourceLine: "Sahih al-Bukhari, Hadith 1" }],
-    push: { title: "TITLE", body: "BODY" },
+    // Push Notification Engine (Phase B): the fixture push must be a
+    // real, gate-passing push — the edge gate's V6 now checks the
+    // title/body (Bengali, 3-12 words, complete body, known
+    // primary_topic, hadith-specific deep link). A stub title/body
+    // would fail V6 and the two gates would no longer agree.
+    push: { title: "দৈনন্দিন জীবনে সৎ থাকার শিক্ষা", body: "দৈনন্দিন জীবনে সৎ থাকতে হবে।", deep_link: "/hadith/h/bukhari-1-1", primary_topic: "intentions" },
     poster,
-    liveHadith: { id: "h1", book_key: "bukhari", chapter_id: 1, hadith_number: 1, arabic: "ARABIC-H", bengali: "BENGALI-H", english: null },
+    liveHadith: { id: "h1", book_key: "bukhari", chapter_id: 1, hadith_number: 1, arabic: "ARABIC-H", bengali: "BENGALI-H", english: null, slug: "bukhari-1-1", topic_bn: "দৈনন্দিন জীবন", lessons_bn: ["দৈনন্দিন জীবনে সৎ থাকতে হবে।"] },
     liveDuas: {},
     history: [],
     hadithCycle: 1,
@@ -3540,9 +3578,12 @@ await t("edge gate: fallback mode — lib and edge agree (V5/V8 skipped, V6 push
     hadithRef: "hadith:h1",
     hadithSourceLine: "Sahih al-Bukhari, Hadith 1",
     cards: [{ kind: "hadith", recordRef: "hadith:h1", arabic: "ARABIC-H", bengali: "BENGALI-H", sourceLine: "Sahih al-Bukhari, Hadith 1" }],
-    push: { title: "TITLE", body: "BODY" },
+    // Push Notification Engine (Phase B): the fixture push must be a
+    // real, gate-passing push — the edge gate's V6 runs its push-text
+    // half even in fallback mode, so a stub title/body would fail it.
+    push: { title: "দৈনন্দিন জীবনে সৎ থাকার শিক্ষা", body: "দৈনন্দিন জীবনে সৎ থাকতে হবে।", deep_link: "/hadith/h/bukhari-1-1", primary_topic: "intentions" },
     poster,
-    liveHadith: { id: "h1", book_key: "bukhari", chapter_id: 1, hadith_number: 1, arabic: "ARABIC-H", bengali: "BENGALI-H", english: null },
+    liveHadith: { id: "h1", book_key: "bukhari", chapter_id: 1, hadith_number: 1, arabic: "ARABIC-H", bengali: "BENGALI-H", english: null, slug: "bukhari-1-1", topic_bn: "দৈনন্দিন জীবন", lessons_bn: ["দৈনন্দিন জীবনে সৎ থাকতে হবে।"] },
     liveDuas: {},
     history: [],
     hadithCycle: 1,
@@ -3565,6 +3606,156 @@ await t("edge gate: fallback mode — lib and edge agree (V5/V8 skipped, V6 push
     assert.equal(libVerdict.results.find((r) => r.id === id).skipped, true, `lib: ${id} skipped`);
   }
   assert.equal(edgeVerdict.results.find((r) => r.id === "bengali_readability_image_quality").pass, true, "V6 passes on the push text");
+});
+
+// ---- Push Notification Engine (Phase B) ----
+
+await t("edge push engine: record_notification_event inserts a click (anon, no CRON secret)", async () => {
+  const pubId = "11111111-2222-3333-4444-555555555555";
+  const svc = makeSvc({
+    publications: [{ id: pubId, kolkata_date: TODAY, status: "published" }],
+  });
+  stubs.holder.svc = svc;
+  const res = await callEdgeNoAuth({
+    action: "record_notification_event",
+    publication_id: pubId,
+    event_type: "click",
+    device_id: "d1",
+    deep_link: "/hadith/h/bukhari-74-5624?push=" + pubId,
+  });
+  assert.equal(res.status, 200);
+  assert.equal(res.json.ok, true);
+  assert.equal(typeof res.json.event_id, "string");
+  assert.equal(svc.tables.daily_content_notification_events.length, 1);
+  const row = svc.tables.daily_content_notification_events[0];
+  assert.equal(row.publication_id, pubId);
+  assert.equal(row.event_type, "click");
+  assert.equal(row.device_id, "d1");
+});
+
+await t("edge push engine: record_notification_event validates input", async () => {
+  const pubId = "11111111-2222-3333-4444-555555555555";
+  const svc = makeSvc({
+    publications: [{ id: pubId, kolkata_date: TODAY, status: "published" }],
+  });
+  stubs.holder.svc = svc;
+  const badType = await callEdgeNoAuth({ action: "record_notification_event", publication_id: pubId, event_type: "bounce" });
+  assert.equal(badType.status, 400);
+  const badId = await callEdgeNoAuth({ action: "record_notification_event", publication_id: "not-a-uuid", event_type: "click" });
+  assert.equal(badId.status, 400);
+  const unknown = await callEdgeNoAuth({ action: "record_notification_event", publication_id: "22222222-3333-4444-5555-666666666666", event_type: "click" });
+  assert.equal(unknown.status, 400);
+  const missing = await callEdgeNoAuth({ action: "record_notification_event", event_type: "click" });
+  assert.equal(missing.status, 400);
+  assert.equal(svc.tables.daily_content_notification_events.length, 0);
+});
+
+await t("edge push engine: record_notification_event dedupes the same click within a minute", async () => {
+  const pubId = "11111111-2222-3333-4444-555555555555";
+  const svc = makeSvc({
+    publications: [{ id: pubId, kolkata_date: TODAY, status: "published" }],
+  });
+  stubs.holder.svc = svc;
+  const body = { action: "record_notification_event", publication_id: pubId, event_type: "click", device_id: "d1" };
+  const first = await callEdgeNoAuth(body);
+  assert.equal(first.status, 200);
+  assert.equal(first.json.ok, true);
+  assert.equal(first.json.deduped, undefined);
+  const second = await callEdgeNoAuth(body);
+  assert.equal(second.status, 200);
+  assert.equal(second.json.ok, true);
+  assert.equal(second.json.deduped, true);
+  assert.equal(svc.tables.daily_content_notification_events.length, 1);
+  // A different event type for the same device is a separate row.
+  const open = await callEdgeNoAuth({ ...body, event_type: "open" });
+  assert.equal(open.status, 200);
+  assert.equal(open.json.deduped, undefined);
+  assert.equal(svc.tables.daily_content_notification_events.length, 2);
+  // A null device_id still records (anonymous) and dedupes.
+  const anonBody = { action: "record_notification_event", publication_id: pubId, event_type: "click" };
+  const anon1 = await callEdgeNoAuth(anonBody);
+  assert.equal(anon1.status, 200);
+  const anon2 = await callEdgeNoAuth(anonBody);
+  assert.equal(anon2.json.deduped, true);
+  assert.equal(svc.tables.daily_content_notification_events.length, 3);
+});
+
+await t("edge push engine: plan_only builds a topic-based push (no fixed template)", async () => {
+  const svc = makeSvc({
+    settings: [{ enabled: true }],
+    hadiths: [hadithRow({
+      id: "bukhari-74-5624",
+      book_key: "bukhari",
+      chapter_id: 74,
+      hadith_number: 5624,
+      arabic: "ARABIC-H",
+      bengali: "রাসূলুল্লাহ ﷺ বলেছেন, ঘুমানোর আগে বাতি নিভিয়ে দাও।",
+      topic_bn: "ঘুমানোর আগে বাতি নেভানো",
+      lessons_bn: ["ঘুমানোর আগে বাতি নিভিয়ে দেওয়া উচিত।"],
+      slug: "bukhari-74-5624",
+    })],
+    duas: ["s1", "s2", "s3", "s4", "s5"].map((s) => duaRow(s)),
+    tokens: [token("t1", "d1")],
+  });
+  stubs.holder.svc = svc;
+  const calls = setWebpush(ok201);
+  const res = await callEdge({ plan_only: true });
+  assert.equal(res.json.ok, true);
+  assert.equal(svc.tables.daily_content_publications.length, 1);
+  const pub = svc.tables.daily_content_publications[0];
+  assert.ok(pub.push, "a push payload is planned");
+  assert.ok(!pub.push.title.includes("আজকের হাদিস"), "no old fixed template");
+  assert.ok(!pub.push.title.includes("📿"), "no emoji in the title");
+  assert.ok(pub.push.title.includes("বাতি"), "the topic is clear in the title");
+  assert.equal(pub.push.deep_link, "/hadith/h/bukhari-74-5624", "hadith-specific deep link");
+  assert.equal(typeof pub.push.primary_topic, "string", "the classified topic is stored");
+  assert.equal(pub.push.title_source, "deterministic", "no AI key in the test env, so the deterministic fallback is used");
+  assert.equal(pub.push.title_ai_error, "no_key");
+  assert.ok(Array.isArray(pub.push.title_variants) && pub.push.title_variants.length === 3, "the 3 variants are recorded");
+  assert.ok(pub.push.body.endsWith("।") || pub.push.body.endsWith("?") || pub.push.body.endsWith("!"), "body ends in a complete sentence");
+  assert.equal(pub.push.image_url, null, "no thumbnail until set_poster");
+  assert.equal(calls.length, 0, "plan_only never sends");
+});
+
+await t("edge push engine: set_poster with a thumbnail sets push.image_url to it (not the portrait)", async () => {
+  const svc = makeSvc({
+    settings: [{ enabled: true }],
+    hadiths: [hadithRow({
+      id: "bukhari-74-5624",
+      book_key: "bukhari",
+      chapter_id: 74,
+      hadith_number: 5624,
+      arabic: "ARABIC-H",
+      bengali: "রাসূলুল্লাহ ﷺ বলেছেন, ঘুমানোর আগে বাতি নিভিয়ে দাও।",
+      topic_bn: "ঘুমানোর আগে বাতি নেভানো",
+      lessons_bn: ["ঘুমানোর আগে বাতি নিভিয়ে দেওয়া উচিত।"],
+      slug: "bukhari-74-5624",
+    })],
+    duas: ["s1", "s2", "s3", "s4", "s5"].map((s) => duaRow(s)),
+    tokens: [token("t1", "d1")],
+  });
+  stubs.holder.svc = svc;
+  const planned = await callEdge({ plan_only: true });
+  assert.equal(planned.json.ok, true);
+  const thumbUrl = `http://stub/storage/v1/object/public/daily-content-posters/${TODAY}/thumbnail.jpg`;
+  const portraitUrl = `http://stub/storage/v1/object/public/daily-content-posters/${TODAY}/portrait.png`;
+  const res = await callEdge({
+    action: "set_poster",
+    kolkata_date: TODAY,
+    poster_qc_status: "passed",
+    poster_asset_id: `poster:${TODAY}`,
+    poster_storage_path: `daily-content-posters/${TODAY}/portrait.png`,
+    poster_url: portraitUrl,
+    poster_urls: { portrait: portraitUrl, thumbnail: thumbUrl },
+    poster_checksum: "a".repeat(64),
+    poster_checksums: { portrait: "a".repeat(64), thumbnail: "b".repeat(64) },
+    poster_scene_id: "night-lantern",
+  });
+  assert.equal(res.status, 200);
+  assert.equal(res.json.ok, true);
+  const pub = svc.tables.daily_content_publications[0];
+  assert.equal(pub.poster_urls.thumbnail, thumbUrl);
+  assert.equal(pub.push.image_url, thumbUrl, "the push image is the thumbnail, not the portrait");
 });
 
 console.log(`edge tests: ${n} passed`);

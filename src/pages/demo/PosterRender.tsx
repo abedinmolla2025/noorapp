@@ -82,6 +82,10 @@ import {
   type VisualHistoryRow,
   type VisualStatusJson,
 } from "@/lib/dailyContent/visualSelection";
+// Push Notification Engine (Phase B, D4): the stored primary topic
+// (classified once at plan time) is the single source of truth for
+// the visual selection — the render is constrained to it.
+import { TOPICS, type TopicId } from "@/lib/dailyContent/visualConceptEngine";
 import { checkOgCardBatch, checkOgVerbatim, effectiveBengaliFirstLayout, ogExportSize, OG_STAGE_SIZE, parsePosterLayout, type OgFitRecord, type OgFormat, type PosterLayout } from "@/lib/dailyContent/ogQc";
 import {
   adaptivePageLabel,
@@ -243,6 +247,10 @@ export default function PosterRender() {
         let record: HadithRecord | null = null;
         let verbatimOk: boolean | null = null;
         let yesterdayScene: string | null = null;
+        // Push Notification Engine (Phase B, D4): the stored primary
+        // topic (classified once at plan time), set in the live
+        // branch below from the row's push.
+        let topicOverride: TopicId | undefined;
 
         if (fixture === "intentions") {
           payload = fixtureCard();
@@ -272,6 +280,9 @@ export default function PosterRender() {
             hadith_ref?: string | null;
             hadith_source_line?: string | null;
             cards?: unknown;
+            // Push Notification Engine (Phase B, D4): the stored push
+            // carries primary_topic — the render is constrained to it.
+            push?: { primary_topic?: string | null } | null;
           };
           if (planMode) {
             const planRes = await fetch("/poster-plan.json");
@@ -281,6 +292,7 @@ export default function PosterRender() {
               hadith_ref?: string | null;
               hadith_source_line?: string | null;
               cards?: unknown;
+              push?: { primary_topic?: string | null } | null;
             };
             if (planJson.kolkata_date && planJson.kolkata_date !== date) {
               throw new Error(`plan_json_date_mismatch:${planJson.kolkata_date}`);
@@ -289,7 +301,7 @@ export default function PosterRender() {
           } else {
             const { data: pub, error: pubError } = await supabasePublic
               .from("daily_content_publications" as never)
-              .select("id, kolkata_date, hadith_ref, hadith_source_line, cards")
+              .select("id, kolkata_date, hadith_ref, hadith_source_line, cards, push")
               .eq("kolkata_date", date)
               .eq("status", "published")
               .maybeSingle();
@@ -299,8 +311,17 @@ export default function PosterRender() {
               hadith_ref?: string | null;
               hadith_source_line?: string | null;
               cards?: unknown;
+              push?: { primary_topic?: string | null } | null;
             };
           }
+          // Push Notification Engine (Phase B, D4): constrain the
+          // visual selection to the topic classified at plan time
+          // (stored on the row's push). When the row carries no stored
+          // topic (a row planned before the engine) the selection
+          // classifies from the hadith text as before.
+          const storedTopic = typeof row.push?.primary_topic === "string" ? row.push.primary_topic : null;
+          topicOverride =
+            storedTopic && TOPICS.some((t) => t.id === storedTopic) ? (storedTopic as TopicId) : undefined;
           const cards = Array.isArray(row.cards) ? (row.cards as Record<string, unknown>[]) : [];
           const stored = cards.find((c) => c.kind === "hadith") as
             | { recordRef?: string; title?: string; arabic?: string; bengali?: string; sourceLine?: string }
@@ -405,7 +426,7 @@ export default function PosterRender() {
           const yesterday = history.find((h) => h.date === addDays(date, -1));
           yesterdayScene = yesterday?.sceneId ?? null;
         }
-        const visual = selectPosterVisual(payload, record, history, date);
+        const visual = selectPosterVisual(payload, record, history, date, topicOverride);
         if (visual.hold || !visual.scene || !visual.selection.chosen) {
           throw new Error(`visual_hold:${visual.hold?.reason ?? "unknown"}: ${visual.hold?.detail ?? ""}`);
         }

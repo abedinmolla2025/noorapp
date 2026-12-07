@@ -742,6 +742,15 @@ interface HadithRow {
   hadith_number: number;
   arabic: string;
   bengali: string | null;
+  // Push Notification Engine (Phase B, 2026-12-07): the topic and
+  // lessons ground the notification title/body (D3 — deterministic,
+  // no AI). `slug` builds the hadith-specific deep link
+  // (/hadith/h/<slug>). All three are nullable: a missing topic falls
+  // back to the classified topic's Bengali label, and a missing slug
+  // falls back to the book page (the gate then fails the deep link).
+  topic_bn: string | null;
+  lessons_bn: string[] | null;
+  slug: string | null;
 }
 interface DuaRow {
   id: string;
@@ -909,7 +918,7 @@ async function fetchHadithPool(svc: Svc): Promise<{ rows: HadithRow[]; truncated
   for (let page = 0; page < HADITH_POOL_MAX_PAGES; page++) {
     let q = svc
       .from("hadiths")
-      .select("id, book_key, chapter_id, hadith_number, arabic, bengali")
+      .select("id, book_key, chapter_id, hadith_number, arabic, bengali, topic_bn, lessons_bn, slug")
       .order("hadith_number", { ascending: true })
       .limit(HADITH_POOL_PAGE_SIZE);
     if (after !== null) q = q.gt("hadith_number", after);
@@ -1061,6 +1070,71 @@ async function resolveDeviceIdsByEndpoint(svc: Svc, endpoint: string): Promise<S
   return deviceIds;
 }
 
+/** Push Notification Engine (Phase B): record one notification
+ *  interaction (click / dismiss / open / read). Called with the anon
+ *  key from the browser / service worker — routed BEFORE the
+ *  CRON-secret gate like the preference actions. The service-role
+ *  client inserts (RLS is enabled with no public INSERT policy, so
+ *  only the service role can write). Input is validated, the
+ *  publication must exist, and a 1-minute per-(publication, device,
+ *  event_type) dedupe keeps a double beacon from inflating counts. */
+async function handleRecordNotificationEvent(svc: Svc, body: Record<string, unknown>): Promise<Response> {
+  const publicationId = body.publication_id;
+  const eventType = body.event_type;
+  const deviceId = body.device_id;
+  const deepLink = body.deep_link;
+  if (typeof publicationId !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(publicationId)) {
+    return jsonResponse({ ok: false, error: "publication_id must be a UUID" }, 400);
+  }
+  if (eventType !== "click" && eventType !== "dismiss" && eventType !== "open" && eventType !== "read") {
+    return jsonResponse({ ok: false, error: "event_type must be click, dismiss, open, or read" }, 400);
+  }
+  if (deviceId !== undefined && deviceId !== null && (typeof deviceId !== "string" || deviceId.length === 0 || deviceId.length > 200)) {
+    return jsonResponse({ ok: false, error: "device_id must be a non-empty string (max 200 chars)" }, 400);
+  }
+  if (deepLink !== undefined && deepLink !== null && (typeof deepLink !== "string" || deepLink.length === 0 || deepLink.length > 500)) {
+    return jsonResponse({ ok: false, error: "deep_link must be a non-empty string (max 500 chars)" }, 400);
+  }
+  // The publication must exist (the FK would reject it, but a clear
+  // 400 is better than a PostgREST error).
+  const { data: pub } = await svc.from("daily_content_publications").select("id").eq("id", publicationId).maybeSingle();
+  if (!pub) {
+    return jsonResponse({ ok: false, error: "unknown publication_id" }, 400);
+  }
+  // 1-minute dedupe per (publication, device, event_type): a double
+  // beacon from the same interaction must not inflate counts.
+  const sinceIso = new Date(Date.now() - 60_000).toISOString();
+  let dupQuery = svc.from("daily_content_notification_events")
+    .select("id")
+    .eq("publication_id", publicationId)
+    .eq("event_type", eventType)
+    .gte("created_at", sinceIso)
+    .limit(1);
+  if (typeof deviceId === "string" && deviceId.length > 0) {
+    dupQuery = dupQuery.eq("device_id", deviceId);
+  } else {
+    dupQuery = dupQuery.is("device_id", null);
+  }
+  const { data: dup } = await dupQuery;
+  if ((dup as unknown[] | null)?.length) {
+    return jsonResponse({ ok: true, deduped: true, publication_id: publicationId, event_type: eventType });
+  }
+  const { data: inserted, error: insertError } = await svc.from("daily_content_notification_events").insert({
+    publication_id: publicationId,
+    device_id: typeof deviceId === "string" ? deviceId : null,
+    event_type: eventType,
+    deep_link: typeof deepLink === "string" ? deepLink : null,
+    // Set explicitly (the column defaults to now() in the database):
+    // the 1-minute dedupe above reads created_at, and an explicit
+    // value keeps the behaviour identical across clients.
+    created_at: new Date().toISOString(),
+  } as never).select("id").single();
+  if (insertError) {
+    return jsonResponse({ ok: false, error: "failed to record notification event" }, 500);
+  }
+  return jsonResponse({ ok: true, event_id: (inserted as { id: string } | null)?.id ?? null, publication_id: publicationId, event_type: eventType });
+}
+
 async function handlePreferenceAction(svc: Svc, body: Record<string, unknown>): Promise<Response> {
   const action = body.action === "opt_out" ? "opt_out" : body.action === "opt_in" ? "opt_in" : body.action === "status" ? "status" : null;
   if (!action) {
@@ -1178,6 +1252,12 @@ const ADAPTIVE_MAX_PAGE = 3;
 
 function isPosterAssetKey(value: unknown): value is string {
   if (typeof value !== "string") return false;
+  // Push Notification Engine (Phase B): "thumbnail" is the 1024x512
+  // topic thumbnail (daily-content-posters/<date>/thumbnail.jpg), the
+  // image the push notification carries (D1). It is a map key only —
+  // it is deliberately NOT added to POSTER_FORMATS, so the primary
+  // poster_url (a PNG portrait) can never be a thumbnail.
+  if (value === "thumbnail") return true;
   if ((POSTER_FORMATS as readonly string[]).includes(value)) return true;
   const m = /^([a-z]+)-p([2-9])$/.exec(value);
   return m !== null && (POSTER_FORMATS as readonly string[]).includes(m[1]) && Number(m[2]) <= ADAPTIVE_MAX_PAGE;
@@ -1188,6 +1268,9 @@ function isValidPosterPageUrl(value: unknown, kolkataDate: string): value is str
   const prefix = `${SUPABASE_URL}/storage/v1/object/public/daily-content-posters/`;
   if (!value.startsWith(prefix)) return false;
   const rest = value.slice(prefix.length);
+  // Push Notification Engine (Phase B): the thumbnail is a JPEG
+  // (centre-cropped scene asset, 1024x512), not a PNG.
+  if (rest === `${kolkataDate}/thumbnail.jpg`) return true;
   return POSTER_FORMATS.some((f) => {
     if (rest === `${kolkataDate}/${f}.png`) return true;
     for (let p = 2; p <= ADAPTIVE_MAX_PAGE; p++) {
@@ -1306,6 +1389,18 @@ async function handleSetPoster(svc: Svc, body: Record<string, unknown>): Promise
   const storedError = qcStatus === "failed"
     ? (priorFailedToday ? `${QUARANTINE_PREFIX}${posterError as string}`.slice(0, 500) : (posterError as string))
     : null;
+  // Push Notification Engine (Phase B, D1): the thumbnail URL, when
+  // the workflow produced one (it is validated as a poster_urls key
+  // above). Null = Text Only — the notification never blocks on a
+  // missing thumbnail.
+  const thumbnailUrl = qcStatus === "passed"
+    && posterUrls !== undefined
+    && typeof posterUrls === "object"
+    && posterUrls !== null
+    && !Array.isArray(posterUrls)
+    && typeof (posterUrls as Record<string, unknown>)["thumbnail"] === "string"
+    ? (posterUrls as Record<string, unknown>)["thumbnail"] as string
+    : null;
   const update = qcStatus === "passed"
     ? {
         poster_asset_id: assetId as string,
@@ -1320,8 +1415,10 @@ async function handleSetPoster(svc: Svc, body: Record<string, unknown>): Promise
         poster_generated_at: now,
         // Push retries re-read the stored push: give them the image.
         // (First-send devices already received the text-only push.)
+        // Push Notification Engine (Phase B, D1): the image is the
+        // topic thumbnail, not the full poster. Null = Text Only.
         push: (pub.push && typeof pub.push === "object"
-          ? { ...pub.push, image_url: posterUrl as string }
+          ? { ...pub.push, image_url: thumbnailUrl }
           : pub.push) as never,
       }
     : {
@@ -1561,6 +1658,613 @@ function approvedContentCards(
   return cards;
 }
 
+// ---- Push Notification Engine (Phase B, 2026-12-07) — title/body
+// generation (D3 AMENDED 2026-12-07 ~17:08 IST, owner decision:
+// AI-first, deterministic fallback) ----
+// The notification title is generated by AI (free tiers only) from
+// the hadith's own topic, lessons, and text, in three variants
+// (A direct, B educational/emotional, C curiosity-truthful), then
+// scored deterministically 0-6 with tie-break A>B>C. When the AI is
+// unavailable (no key, rate limit, quota, provider down, auth
+// failure, timeout, bad response) the deterministic topic-based
+// variants (from topic_bn / the classified topic's Bengali label)
+// are used instead — the notification still goes out. There is NO
+// fallback to the old fixed template ("আজকের হাদিস — …"). The body
+// is always built deterministically: the first complete sentence of
+// the first lesson, else a fixed topic template — never truncated
+// mid-sentence. If no variant survives QC and no body can be built,
+// the generator returns null and planDay records a failed plan (the
+// row is HELD). The topic is classified by the engine's own
+// classifyHadith (the same code the V5 gate uses), so the two
+// classifications cannot drift (design Risk #1, closed by
+// construction). The generator takes the already-classified topicId
+// (planDay classifies once) so it is unit-testable without a full
+// HadithInput.
+//
+// AI constraints (standing free-only policy, INR 0): Gemini AI Studio
+// FREE (gemini-3-flash-preview) primary, Groq FREE
+// (openai/gpt-oss-120b) secondary. No Anthropic/OpenAI, no paid
+// service. Keys come from Edge Function secrets (GEMINI_API_KEY,
+// GROQ_API_KEY) — never hardcoded, never printed; a missing key
+// means the AI path is skipped, not an error. On 429 the failure is
+// classified (rate limit vs daily quota exhausted vs provider
+// unavailable); auth failure (401/403) is NEVER retried and NEVER
+// fails over to the secondary — it falls straight back to the
+// deterministic variants. Every AI title still passes the same
+// deterministic QC (hard checks + scoring) and the 8-gate.
+//
+// The claim check here uses ONLY the clickbait blocklist (promise
+// phrasing such as "সওয়াব পাবেন"), NOT the bare-word
+// RELIGIOUS_CLAIM_PATTERNS: a bare topic word such as "সওয়াব" or
+// "ফজিলত" inside topic_bn is the hadith's own topic, not an invented
+// claim, and flagging it would reject legitimate topics. The gate's
+// V4 (fabricated-claims) is the backstop for bare claim words, and
+// it treats the hadith's topic_bn as source wording (see
+// gateEvalFabricatedClaimsDetection), so a topic-derived word passes
+// there while an invented one fails.
+
+/** Clickbait / promise phrasing that must never appear in a push
+ *  title or body — checked even when the phrase is in the hadith
+ *  (V4). The virtue words use PROMISE phrases ("সওয়াব পাবেন"), not
+ *  the bare word ("সওয়াব"): a bare word is a legitimate topic
+ *  (e.g. a topic "সওয়াবের কাজ"), and flagging it would reject
+ *  real topics. */
+export const CLICKBAIT_PATTERNS: RegExp[] = [
+  /সওয়াব (পাবেন|পাওয়া|মিলবে|পেতে)/,
+  /সাওয়াব (পাবেন|পাওয়া|মিলবে|পেতে)/,
+  /অবশ্যই পড়ুন|এখনই পড়ুন|মিস করবেন না|না পড়লে/,
+  /চমকে যাবেন|অবাক হবেন|জানলে অবাক|জানলে চমকে/,
+  /১০০%|100%/,
+  /শুধু আজ|শুধুমাত্র আজ/,
+  /ক্লিক করুন|click (here|now)/i,
+  /সবাই পড়ছে|ভাইরাল/,
+  /গোপন (রহস্য|তথ্য|উপায়)|secret/i,
+  /জান্নাত (পাবেন|নিশ্চিত)|জাহান্নাম থেকে (মুক্তি|বাঁচবেন)/,
+  /টাকা (পাবেন|আসবে)|ধনী হবেন/,
+];
+
+const PUSH_TITLE_B_FRAMING = "রাসুলুল্লাহ ﷺ শেখালেন:";
+const PUSH_TITLE_C_SUFFIX = "সম্পর্কে রাসুলুল্লাহ ﷺ কী বলেছেন?";
+
+/** Bengali-only text: no Latin letters (a-zA-Z). Bengali, Arabic
+ *  (including ﷺ), digits, and punctuation are allowed. */
+export function isBengaliOnlyText(s: string): boolean {
+  return !/[A-Za-z]/.test(s);
+}
+
+/** Word count: whitespace-separated tokens. */
+export function pushTitleWordCount(title: string): number {
+  return title.trim().split(/\s+/).filter((w) => w.length > 0).length;
+}
+
+/** Which of the three generated variants a title is. Returns null
+ *  for a title that is not a generated title (the legacy fixed
+ *  template "📿 আজকের হাদিস — …"): the structure check does not
+ *  apply to legacy titles, so the first day after deployment cannot
+ *  spuriously fail V7 on yesterday's legacy title. */
+export function detectPushTitleVariant(title: string): "a" | "b" | "c" | null {
+  const t = title.trim();
+  if (t.startsWith("📿") || t.includes("আজকের হাদিস")) return null;
+  if (t.startsWith(PUSH_TITLE_B_FRAMING) || t.includes("— রাসুলের ﷺ শিক্ষা")) return "b";
+  if (t.includes("সম্পর্কে") && /কী বলেছেন\?\s*$/.test(t)) return "c";
+  return "a";
+}
+
+/** Kolkata date arithmetic (YYYY-MM-DD, UTC-based so it is
+ *  timezone-independent). */
+export function kolkataDateMinusDays(dateStr: string, days: number): string {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr);
+  if (!m) return dateStr;
+  const dt = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
+  dt.setUTCDate(dt.getUTCDate() - days);
+  const mm = String(dt.getUTCMonth() + 1).padStart(2, "0");
+  const dd = String(dt.getUTCDate()).padStart(2, "0");
+  return `${dt.getUTCFullYear()}-${mm}-${dd}`;
+}
+
+/** Recent push titles from the published history (most recent first).
+ *  `days` is the lookback window (default 14). The previous title is
+ *  the most recently published title (yesterday when yesterday
+ *  published; the last published day otherwise). */
+export function extractRecentPushTitles(
+  pubs: Array<{ kolkata_date: string; push?: Record<string, unknown> | null }>,
+  kolkataDate: string,
+  days = 14,
+): { recentTitles: string[]; previousTitle: string | null } {
+  const cutoff = kolkataDateMinusDays(kolkataDate, days);
+  const titles: string[] = [];
+  for (const row of pubs) {
+    if (row.kolkata_date < cutoff || row.kolkata_date >= kolkataDate) continue;
+    const push = row.push;
+    const title = push && typeof push === "object" ? (push as Record<string, unknown>).title : null;
+    if (typeof title === "string" && title.length > 0) titles.push(title);
+  }
+  return { recentTitles: titles, previousTitle: titles[0] ?? null };
+}
+
+/** Keyword set for the topic-match check: the full topic text
+ *  itself plus the classified topic's Bengali keywords. The full
+ *  topic text is included (not just its words) so a single-word
+ *  topic (e.g. "মা") can still ground a title — the title is built
+ *  from the topic text, so it always contains it. A short topic
+ *  word can match inside another word, but the topic-match is one
+ *  check among many (length, Bengali, clickbait, and the gate's
+ *  re-check), so a spurious substring match is not a safety hole. */
+export function pushTopicKeywords(topicText: string, topicId: TopicId): string[] {
+  const topic = topicById(topicId);
+  const words = topicText.split(/\s+/).filter((w) => w.length >= 2);
+  return [...new Set([topicText, ...words, ...(topic?.keywordsBn ?? [])])];
+}
+
+/** Hard-fail check for one title variant. Returns a reason string
+ *  when the variant must be discarded, else null. */
+function pushTitleHardFail(
+  title: string,
+  topicKeywords: string[],
+  recentTitles: string[],
+  previousVariant: "a" | "b" | "c" | null,
+  variant: "a" | "b" | "c",
+): string | null {
+  const words = pushTitleWordCount(title);
+  if (words < 3 || words > 12) return `title is ${words} words (must be 3-12)`;
+  if (!isBengaliOnlyText(title)) return "title contains Latin letters";
+  if (title.includes("  ")) return "title contains double spaces";
+  if (title.includes("।")) return "title contains a sentence-ending danda";
+  for (const re of CLICKBAIT_PATTERNS) {
+    if (re.test(title)) return `title matches clickbait pattern ${re.source}`;
+  }
+  if (!topicKeywords.some((k) => title.includes(k))) return "title does not contain a topic keyword";
+  if (recentTitles.includes(title)) return "title repeats a title from the last 14 days";
+  if (previousVariant !== null && previousVariant === variant) {
+    return `title uses the same variant (${variant}) as the previous day's title`;
+  }
+  return null;
+}
+
+/** Deterministic 0-6 score for a surviving variant. Points 1, 2, 4
+ *  and 6 are automatic for survivors (the hard checks already
+ *  enforced them); clarity (5-10 words) is the main differentiator,
+ *  and naturalness rejects awkward punctuation. */
+function scorePushTitle(title: string): number {
+  let score = 0;
+  score += 1; // 1. topic match (enforced by the hard check)
+  score += 1; // 2. accuracy (no claim/virtue/reward/number/promise — enforced by the hard check)
+  const words = pushTitleWordCount(title);
+  if (words >= 5 && words <= 10) score += 1; // 3. clarity
+  score += 1; // 4. interest (never the bare fixed template)
+  const trimmed = title.trim();
+  const natural = !trimmed.endsWith(":") && !trimmed.endsWith(",") && !trimmed.includes("  ");
+  if (natural) score += 1; // 5. natural
+  score += 1; // 6. uniqueness (enforced by the hard check)
+  return score;
+}
+
+/** Build the push body. The first complete sentence of the first
+ *  lesson (complete = ends in ।/?/!, ≤110 chars, Bengali-only, no
+ *  clickbait), else the fixed topic template. Returns null when even
+ *  the fixed template exceeds 120 chars (the row is held). The body
+ *  is never truncated mid-sentence. */
+export function buildPushBody(topicText: string, lessonsBn: string[] | null): string | null {
+  const lessons = Array.isArray(lessonsBn) ? lessonsBn.filter((l) => typeof l === "string" && l.trim().length > 0) : [];
+  if (lessons.length > 0) {
+    const first = (lessons[0] as string).trim();
+    // First sentence: up to and including the first sentence-ending
+    // punctuation (।/?/!).
+    const m = /^[^।?!]+[।?!]/.exec(first);
+    if (m) {
+      const sentence = m[0].trim();
+      if (
+        sentence.length <= 110 &&
+        isBengaliOnlyText(sentence) &&
+        !CLICKBAIT_PATTERNS.some((re) => re.test(sentence))
+      ) {
+        return sentence;
+      }
+    }
+  }
+  const fallback = `${topicText} সম্পর্কে রাসুলুল্লাহ ﷺ-এর শিক্ষা জানুন।`;
+  if (fallback.length > 120) return null;
+  if (!isBengaliOnlyText(fallback)) return null;
+  if (CLICKBAIT_PATTERNS.some((re) => re.test(fallback))) return null;
+  return fallback;
+}
+
+export type PushTitleVariant = "a" | "b" | "c";
+
+export type PushTitleResult = {
+  title: string;
+  body: string;
+  variant: PushTitleVariant;
+  primary_topic: TopicId;
+  // Where the title came from: the AI provider/model that produced
+  // it ("ai:gemini:gemini-3-flash-preview" /
+  // "ai:groq:openai/gpt-oss-120b"), or "deterministic" when the AI
+  // was unavailable and the topic-based variants were used. Recorded
+  // on the push payload.
+  title_source: string;
+  // Why the AI was not used (null when it was). One of: no_key,
+  // auth_failed, rate_limited, quota_exhausted, unavailable, timeout,
+  // parse_error, ai_titles_failed_qc.
+  title_ai_error: string | null;
+  title_variants: Array<{
+    variant: PushTitleVariant;
+    title: string;
+    score: number;
+    discarded: boolean;
+    discardReason?: string;
+  }>;
+};
+
+// ---- AI title generation (D3 amended 2026-12-07: AI-first) ----
+// Free tiers only (INR 0): Gemini AI Studio FREE
+// (gemini-3-flash-preview) primary, Groq FREE (openai/gpt-oss-120b)
+// secondary. Keys come from Edge Function secrets (GEMINI_API_KEY,
+// GROQ_API_KEY) — never hardcoded, never printed; a missing key
+// means the AI path is skipped, not an error.
+
+export const GEMINI_TITLE_MODEL = "gemini-3-flash-preview";
+export const GROQ_TITLE_MODEL = "openai/gpt-oss-120b";
+export const AI_TITLE_TIMEOUT_MS = 15_000;
+
+/** The grounded prompt: ONLY the hadith's topic, lessons, and text.
+ *  The model must not invent anything beyond them. */
+export function buildAiTitlePrompt(opts: { topicText: string; lessonsBn: string[] | null; bengali: string | null }): string {
+  const lessons = (Array.isArray(opts.lessonsBn) ? opts.lessonsBn : [])
+    .filter((l) => typeof l === "string" && l.trim().length > 0)
+    .slice(0, 3)
+    .join(" ")
+    .slice(0, 400);
+  const bengali = (opts.bengali ?? "").trim().slice(0, 600);
+  return [
+    "You are writing push-notification titles in Bengali for a daily Hadith app (Noor App).",
+    "You will be given ONLY the hadith's topic, its lessons, and its Bengali text.",
+    "Write THREE Bengali titles (no English, no emoji), each 3-12 words:",
+    "A (direct): state the topic plainly as a title.",
+    "B (educational/emotional): convey what the hadith teaches, in a warm and meaningful way.",
+    "C (curiosity, truthful): pose a question that makes the reader want to learn what the Prophet ﷺ said — but the question must be honest and answerable from the hadith, never sensational.",
+    "",
+    "STRICT RULES (a title that breaks any rule is rejected):",
+    "- Use ONLY the information in the given topic, lessons, and text. Do NOT invent a virtue, reward, blessing, grading, scholar, number, or any claim that is not in the given text.",
+    "- No clickbait, no exaggeration, no fear-mongering, no urgency (\"now\", \"today only\", \"don't miss\"), no promises (\"you will get…\"), no \"100%\".",
+    "- Bengali only (the honorific ﷺ is allowed). No Latin letters, no emoji.",
+    "- Each title must make the TOPIC clear at a glance.",
+    "- Each title must be 3-12 words.",
+    "",
+    `Hadith topic: ${opts.topicText}`,
+    lessons ? `Lessons: ${lessons}` : "Lessons: (none given)",
+    bengali ? `Hadith text (Bengali): ${bengali}` : "Hadith text (Bengali): (none given)",
+    "",
+    "Reply with ONLY a JSON object, no other text:",
+    '{"a": "<title A>", "b": "<title B>", "c": "<title C>"}',
+  ].join("\n");
+}
+
+/** Parse the AI's JSON reply (a markdown code fence is stripped).
+ *  Returns null when the reply is not a well-formed {a, b, c}. */
+export function parseAiTitleJson(text: string): { a: string; b: string; c: string } | null {
+  if (!text) return null;
+  let cleaned = text.trim();
+  const fenced = /^```(?:json)?\s*([\s\S]*?)```\s*$/.exec(cleaned);
+  if (fenced) cleaned = fenced[1].trim();
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(cleaned);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const obj = parsed as Record<string, unknown>;
+  const a = obj.a;
+  const b = obj.b;
+  const c = obj.c;
+  if (typeof a !== "string" || typeof b !== "string" || typeof c !== "string") return null;
+  if (!a.trim() || !b.trim() || !c.trim()) return null;
+  return { a: a.trim(), b: b.trim(), c: c.trim() };
+}
+
+export type AiFailureKind = "auth_failed" | "rate_limited" | "quota_exhausted" | "unavailable";
+
+/** Classify an AI provider HTTP failure. 429 is split into rate
+ *  limit vs daily quota exhausted from the error text (the providers
+ *  name the quota metric: "per minute" = rate limit, "per day" /
+ *  "daily" = daily quota). Auth failure (401/403) is its own kind. */
+export function classifyAiHttpError(status: number, bodyText: string): AiFailureKind {
+  if (status === 401 || status === 403) return "auth_failed";
+  if (status === 429) {
+    const lower = (bodyText ?? "").toLowerCase();
+    if (lower.includes("per day") || lower.includes("daily") || lower.includes("per_day")) return "quota_exhausted";
+    if (lower.includes("per minute") || lower.includes("rate limit") || lower.includes("rate_limit")) return "rate_limited";
+    if (lower.includes("quota")) return "quota_exhausted";
+    return "rate_limited";
+  }
+  return "unavailable";
+}
+
+function aiError(kind: string, message: string): Error {
+  const e = new Error(message);
+  (e as Error & { kind: string }).kind = kind;
+  return e;
+}
+
+async function fetchWithTimeout(url: string, init: RequestInit, timeoutMs: number): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function callGeminiTitleApi(apiKey: string, prompt: string): Promise<string> {
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_TITLE_MODEL}:generateContent`;
+  let res: Response;
+  try {
+    res = await fetchWithTimeout(url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        // The key travels in a header (not the URL) so it never
+        // appears in a logged request line.
+        "x-goog-api-key": apiKey,
+      },
+      body: JSON.stringify({
+        contents: [{ parts: [{ text: prompt }] }],
+        generationConfig: { temperature: 0.7, maxOutputTokens: 300 },
+      }),
+    }, AI_TITLE_TIMEOUT_MS);
+  } catch (e) {
+    if (e instanceof Error && e.name === "AbortError") throw aiError("timeout", "gemini request timed out");
+    throw aiError("unavailable", `gemini request failed: ${e instanceof Error ? e.message : String(e)}`);
+  }
+  const bodyText = await res.text().catch(() => "");
+  if (!res.ok) {
+    throw aiError(classifyAiHttpError(res.status, bodyText), `gemini http ${res.status}`);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(bodyText);
+  } catch {
+    throw aiError("parse_error", "gemini response is not JSON");
+  }
+  const text = (parsed as { candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }> })
+    ?.candidates?.[0]?.content?.parts?.map((p) => p.text ?? "").join("") ?? "";
+  if (!text.trim()) throw aiError("parse_error", "gemini response has no text");
+  return text;
+}
+
+async function callGroqTitleApi(apiKey: string, prompt: string): Promise<string> {
+  const url = "https://api.groq.com/openai/v1/chat/completions";
+  let res: Response;
+  try {
+    res = await fetchWithTimeout(url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({
+        model: GROQ_TITLE_MODEL,
+        messages: [{ role: "user", content: prompt }],
+        temperature: 0.7,
+        max_tokens: 300,
+      }),
+    }, AI_TITLE_TIMEOUT_MS);
+  } catch (e) {
+    if (e instanceof Error && e.name === "AbortError") throw aiError("timeout", "groq request timed out");
+    throw aiError("unavailable", `groq request failed: ${e instanceof Error ? e.message : String(e)}`);
+  }
+  const bodyText = await res.text().catch(() => "");
+  if (!res.ok) {
+    throw aiError(classifyAiHttpError(res.status, bodyText), `groq http ${res.status}`);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(bodyText);
+  } catch {
+    throw aiError("parse_error", "groq response is not JSON");
+  }
+  const text = (parsed as { choices?: Array<{ message?: { content?: string } }> })
+    ?.choices?.[0]?.message?.content ?? "";
+  if (typeof text !== "string" || !text.trim()) throw aiError("parse_error", "groq response has no text");
+  return text;
+}
+
+async function tryAiProvider(
+  provider: "gemini" | "groq",
+  apiKey: string,
+  prompt: string,
+): Promise<
+  | { variants: { a: string; b: string; c: string }; provider: "gemini" | "groq"; model: string }
+  | { error: string }
+> {
+  try {
+    const text = provider === "gemini"
+      ? await callGeminiTitleApi(apiKey, prompt)
+      : await callGroqTitleApi(apiKey, prompt);
+    const variants = parseAiTitleJson(text);
+    if (!variants) return { error: "parse_error" };
+    return { variants, provider, model: provider === "gemini" ? GEMINI_TITLE_MODEL : GROQ_TITLE_MODEL };
+  } catch (e) {
+    return { error: (e as { kind?: string }).kind ?? "unavailable" };
+  }
+}
+
+/** Generate the 3 AI title variants. Primary Gemini (free tier),
+ *  secondary Groq (free tier). Auth failure (401/403) is NEVER
+ *  retried and NEVER fails over to the secondary — it returns
+ *  immediately. Any other failure falls over to the secondary when
+ *  its key is present. A missing key on both providers is not an
+ *  error — it means the AI path is skipped ("no_key"). */
+export async function generateAiTitleVariants(opts: { topicText: string; lessonsBn: string[] | null; bengali: string | null }): Promise<
+  | { variants: { a: string; b: string; c: string }; provider: "gemini" | "groq"; model: string }
+  | { error: string }
+> {
+  const prompt = buildAiTitlePrompt(opts);
+  const geminiKey = (Deno.env.get("GEMINI_API_KEY") ?? "").trim();
+  const groqKey = (Deno.env.get("GROQ_API_KEY") ?? "").trim();
+  if (!geminiKey && !groqKey) return { error: "no_key" };
+  if (geminiKey) {
+    const primary = await tryAiProvider("gemini", geminiKey, prompt);
+    if ("variants" in primary) return primary;
+    if (primary.error === "auth_failed") return { error: "auth_failed" };
+    if (!groqKey) return { error: primary.error };
+    const secondary = await tryAiProvider("groq", groqKey, prompt);
+    if ("variants" in secondary) return secondary;
+    return { error: secondary.error };
+  }
+  const secondary = await tryAiProvider("groq", groqKey, prompt);
+  if ("variants" in secondary) return secondary;
+  return { error: secondary.error };
+}
+
+/** The deterministic topic-based variants (the fallback when the AI
+ *  is unavailable, and the pre-amendment generator). A is the topic
+ *  itself, B frames it as the Prophet's ﷺ teaching, C asks what the
+ *  Prophet ﷺ said about it. */
+function buildDeterministicTitleCandidates(topicText: string): Array<{ variant: PushTitleVariant; title: string }> {
+  return [
+    { variant: "a", title: topicText },
+    { variant: "b", title: `${PUSH_TITLE_B_FRAMING} ${topicText}` },
+    { variant: "c", title: `${topicText} ${PUSH_TITLE_C_SUFFIX}` },
+  ];
+}
+
+/** Shared selection: hard-check each candidate, score the survivors
+ *  0-6, highest wins, tie-break A>B>C (candidates are in A,B,C
+ *  order and only a strictly higher score replaces the best). */
+function selectPushTitle(
+  candidates: Array<{ variant: PushTitleVariant; title: string }>,
+  opts: { recentTitles: string[]; previousTitleVariant: PushTitleVariant | null; topicKeywords: string[] },
+): { best: { variant: PushTitleVariant; title: string; score: number } | null; scored: PushTitleResult["title_variants"] } {
+  const scored: PushTitleResult["title_variants"] = [];
+  let best: { variant: PushTitleVariant; title: string; score: number } | null = null;
+  for (const c of candidates) {
+    const reason = pushTitleHardFail(c.title, opts.topicKeywords, opts.recentTitles, opts.previousTitleVariant, c.variant);
+    if (reason !== null) {
+      scored.push({ variant: c.variant, title: c.title, score: 0, discarded: true, discardReason: reason });
+      continue;
+    }
+    const score = scorePushTitle(c.title);
+    scored.push({ variant: c.variant, title: c.title, score, discarded: false });
+    if (best === null || score > best.score) {
+      best = { variant: c.variant, title: c.title, score };
+    }
+  }
+  return { best, scored };
+}
+
+/** Generate the push title + body for one hadith. AI-first (owner
+ *  decision 2026-12-07): the AI generates the 3 variants from the
+ *  hadith's topic, lessons, and text; when the AI is unavailable
+ *  (no key, rate limit, quota, provider down, auth failure,
+ *  timeout, bad response) the deterministic topic-based variants
+ *  are used instead. Both paths go through the same QC
+ *  (hard checks + scoring); the body is always built
+ *  deterministically. `topicBn` is the hadith's own topic; when it
+ *  is missing/empty the classified topic's Bengali label grounds
+ *  the title instead. Returns null when no variant survives the
+ *  hard checks or no body can be built (the row is HELD; planDay
+ *  records a failed plan — no fallback to the old fixed template). */
+export async function generatePushTitleBody(opts: {
+  topicBn: string | null;
+  topicId: TopicId;
+  lessonsBn: string[] | null;
+  bengali: string | null;
+  recentTitles: string[];
+  previousTitleVariant: PushTitleVariant | null;
+}): Promise<PushTitleResult | null> {
+  const topic = topicById(opts.topicId) ?? topicById(DEFAULT_TOPIC_ID);
+  const topicText = ((opts.topicBn ?? "").trim().replace(/\s+/g, " ")) || topic.labelBn;
+  if (!topicText) return null;
+  const keywords = pushTopicKeywords(topicText, topic.id);
+  // The body is deterministic and needed either way — build it
+  // first so a body that cannot be built never spends an AI call.
+  const body = buildPushBody(topicText, opts.lessonsBn);
+  if (body === null) return null;
+  const selOpts = { recentTitles: opts.recentTitles, previousTitleVariant: opts.previousTitleVariant, topicKeywords: keywords };
+  // AI-first.
+  const ai = await generateAiTitleVariants({ topicText, lessonsBn: opts.lessonsBn, bengali: opts.bengali });
+  if ("variants" in ai) {
+    const aiCandidates: Array<{ variant: PushTitleVariant; title: string }> = [
+      { variant: "a", title: ai.variants.a },
+      { variant: "b", title: ai.variants.b },
+      { variant: "c", title: ai.variants.c },
+    ];
+    const { best, scored } = selectPushTitle(aiCandidates, selOpts);
+    if (best !== null) {
+      return {
+        title: best.title,
+        body,
+        variant: best.variant,
+        primary_topic: topic.id,
+        title_source: `ai:${ai.provider}:${ai.model}`,
+        title_ai_error: null,
+        title_variants: scored,
+      };
+    }
+    // The AI returned titles but all failed QC — fall through to
+    // the deterministic variants (and record that the AI titles
+    // failed QC).
+    const det = selectPushTitle(buildDeterministicTitleCandidates(topicText), selOpts);
+    if (det.best !== null) {
+      return {
+        title: det.best.title,
+        body,
+        variant: det.best.variant,
+        primary_topic: topic.id,
+        title_source: "deterministic",
+        title_ai_error: "ai_titles_failed_qc",
+        title_variants: det.scored,
+      };
+    }
+    return null;
+  }
+  // The AI was unavailable — deterministic fallback.
+  const det = selectPushTitle(buildDeterministicTitleCandidates(topicText), selOpts);
+  if (det.best === null) return null;
+  return {
+    title: det.best.title,
+    body,
+    variant: det.best.variant,
+    primary_topic: topic.id,
+    title_source: "deterministic",
+    title_ai_error: ai.error,
+    title_variants: det.scored,
+  };
+}
+
+/** Append the click-attribution parameter to a hadith-specific deep
+ *  link. The publication id does not exist at plan time, so the
+ *  parameter is appended at SEND time (first send and retry), not
+ *  stored on the row: the stored push.deep_link stays the base
+ *  /hadith/h/<slug> link, and every sent payload carries
+ *  ?push=<publicationId>. A link that already carries it is left
+ *  alone. */
+export function withPushAttribution(deepLink: string, publicationId: string): string {
+  if (!deepLink || !publicationId) return deepLink;
+  if (deepLink.includes("push=")) return deepLink;
+  const sep = deepLink.includes("?") ? "&" : "?";
+  return `${deepLink}${sep}push=${publicationId}`;
+}
+
+/** The payload actually sent to a device: the stored push plus the
+ *  send-time attribution (publication id, the event endpoint the
+ *  service worker beacons to, and the ?push= deep link). The stored
+ *  push is never mutated. */
+export function buildPushSendPayload(
+  storedPush: Record<string, unknown>,
+  publicationId: string,
+): Record<string, unknown> {
+  const deepLink = typeof storedPush.deep_link === "string" ? storedPush.deep_link : "";
+  return {
+    ...storedPush,
+    deep_link: withPushAttribution(deepLink, publicationId),
+    publication_id: publicationId,
+    event_url: `${SUPABASE_URL}/functions/v1/daily-content`,
+  };
+}
+
 async function planDay(svc: Svc, kolkataDate: string) {
   // The day's Islamic context — recorded on every plan return,
   // including the fail-closed truncated path below. Corrections are
@@ -1624,16 +2328,26 @@ async function planDay(svc: Svc, kolkataDate: string) {
   // Current-cycle history (rows of the current cycle only).
   const { data: pubs } = await svc
     .from("daily_content_publications")
-    .select("hadith_ref, cards, hadith_cycle, card_cycle, status")
+    // Push Notification Engine (Phase B): `kolkata_date` + `push`
+    // feed the title-history check (V7: 14-day repeat + same
+    // structure as the previous day).
+    .select("kolkata_date, hadith_ref, cards, hadith_cycle, card_cycle, status, push")
     .eq("status", "published")
     .order("kolkata_date", { ascending: false })
     .limit(500);
   const rows = (pubs ?? []) as Array<{
+    kolkata_date: string;
     hadith_ref: string | null;
     cards: Array<{ recordRef: string }> | null;
     hadith_cycle: number;
     card_cycle: number;
+    push: Record<string, unknown> | null;
   }>;
+  // Push Notification Engine (Phase B): the last 14 days' titles +
+  // the previous title's variant, for the generator's uniqueness
+  // rule (the gate's V7 re-checks the same history).
+  const { recentTitles, previousTitle } = extractRecentPushTitles(rows, kolkataDate);
+  const previousTitleVariant = previousTitle ? detectPushTitleVariant(previousTitle) : null;
   const hadithCycle = rows.length ? Math.max(...rows.map((r) => r.hadith_cycle ?? 1)) : 1;
   const cardCycle = rows.length ? Math.max(...rows.map((r) => r.card_cycle ?? 1)) : 1;
   const hadithUsed = new Set(
@@ -1703,7 +2417,13 @@ async function planDay(svc: Svc, kolkataDate: string) {
   const hadithSourceLine = hadith
     ? `${BOOK_NAMES[hadith.book_key] ?? hadith.book_key}, Hadith ${hadith.hadith_number}`
     : null;
-  const hadithLink = hadith?.book_key === "bukhari" ? "/hadith/sahih-bukhari/bangla" : "/hadith";
+  // Push Notification Engine (Phase B): the deep link goes to the
+  // specific Hadith Detail Page when the hadith has a slug; the book
+  // page is only a fallback (the gate's V6 fails a generic book-page
+  // deep link, so a slug-less hadith is held at publish time).
+  const hadithLink = hadith?.slug
+    ? `/hadith/h/${hadith.slug}`
+    : (hadith?.book_key === "bukhari" ? "/hadith/sahih-bukhari/bangla" : "/hadith");
 
   // Content cards: the approved run's eligible cards first, in the run's
   // order, then the seeded selection fills the remaining slots (deduped
@@ -1739,17 +2459,56 @@ async function planDay(svc: Svc, kolkataDate: string) {
   }
   const finalCards = cards.slice(0, 5);
 
-  const push = hadith
+  // Push Notification Engine (Phase B): the title/body are generated
+  // AI-first with a deterministic fallback (D3 amended 2026-12-07).
+  // The topic is classified once, here, with the engine's own
+  // classifyHadith (the same code the V5 gate uses), and the
+  // classified topic is stored on the push payload as primary_topic
+  // — the single source of truth the poster render, the thumbnail,
+  // and the gate all consume (D4). If no title/body can be grounded,
+  // the generator returns null and the push is null: the plan is
+  // recorded as failed (the row is HELD) — there is NO fallback to
+  // the old fixed template.
+  const pushTitle = hadith
+    ? await generatePushTitleBody({
+        topicBn: hadith.topic_bn ?? null,
+        topicId: classifyHadith({
+          ref: `hadith:${hadith.id}`,
+          bookKey: hadith.book_key,
+          chapterId: hadith.chapter_id,
+          chapterTitleEn: null,
+          bengali: hadith.bengali ?? "",
+          arabic: hadith.arabic,
+          english: null,
+          sourceLine: hadithSourceLine ?? "",
+        }).topicId,
+        lessonsBn: hadith.lessons_bn ?? null,
+        bengali: hadith.bengali ?? null,
+        recentTitles,
+        previousTitleVariant,
+      })
+    : null;
+  const push = hadith && pushTitle
     ? {
-        title: clampText(`📿 আজকের হাদিস — ${hadithSourceLine}`, 60),
-        body: clampText(
-          `Assalamu Alaikum! ${(hadith.bengali ?? "").trim()}${finalCards.length ? ` + আজকের ${finalCards.length}টি ইসলামিক কার্ড দেখুন।` : ""}`,
-          120,
-        ),
+        title: pushTitle.title,
+        body: pushTitle.body,
         deep_link: hadithLink,
         icon: DEFAULT_ICON,
         badge: DEFAULT_BADGE,
+        // D1: the image is the topic thumbnail, set by set_poster
+        // after the poster workflow produces it. Null until then —
+        // a notification with no thumbnail goes Text Only, it never
+        // blocks the publish.
         image_url: null,
+        primary_topic: pushTitle.primary_topic,
+        title_variants: pushTitle.title_variants,
+        title_variant: pushTitle.variant,
+        // D3 amended: which path produced the title (the AI
+        // provider/model, or "deterministic"), and why the AI was
+        // not used (null when it was).
+        title_source: pushTitle.title_source,
+        title_ai_error: pushTitle.title_ai_error,
+        notification_variant: "text_thumbnail" as const,
       }
     : null;
 
@@ -2132,7 +2891,15 @@ async function runRetries(svc: Svc): Promise<{ retried: number; sent: number; fa
     const attempts = (row.attempts ?? 0) + 1;
     try {
       const sub = JSON.parse(String((tok as { token: string }).token));
-      await sendPushWithTimeout(sub, JSON.stringify((pub as { push: unknown }).push));
+      // Push Notification Engine (Phase B): retries re-read the
+      // stored push; wrap it with the same send-time attribution as
+      // the first send (publication_id, event_url, ?push= deep link)
+      // so a retried notification is attributable too.
+      const retryPayload = buildPushSendPayload(
+        (pub as { push: Record<string, unknown> }).push,
+        row.publication_id,
+      );
+      await sendPushWithTimeout(sub, JSON.stringify(retryPayload));
       // H3: a sent update that matches zero rows is not a success. The
       // push went out, so this falls into the catch below and degrades
       // to retryable (the known at-least-once window); it must not be
@@ -3349,6 +4116,11 @@ type GateHadithShape = {
   arabic: string;
   bengali: string | null;
   english?: string | null;
+  // Push Notification Engine (Phase B): slug + topic_bn feed the V6
+  // deep-link and topic-match checks.
+  topic_bn?: string | null;
+  lessons_bn?: string[] | null;
+  slug?: string | null;
 };
 
 function gateBuildHadithInput(card: GateCardShape, record?: GateHadithShape | null): HadithInput {
@@ -3444,6 +4216,9 @@ export type GateHistoryRowShape = {
   poster_scene_id: string | null;
   hadith_cycle: number | null;
   card_cycle: number | null;
+  // Push Notification Engine (Phase B): the stored push (title) feeds
+  // the V7 14-day title-history check.
+  push?: Record<string, unknown> | null;
 };
 
 export type GateInputShape = {
@@ -3451,7 +4226,12 @@ export type GateInputShape = {
   hadithRef: string | null;
   hadithSourceLine: string | null;
   cards: GateCardShape[];
-  push: { title: string; body: string } | null;
+  // Push Notification Engine (Phase B): deep_link + primary_topic
+  // feed the V6 checks (deep-link specificity, topic-match,
+  // thumbnail consistency). Optional: rows planned before the
+  // engine carry neither, and the gate fails closed on a missing
+  // deep link / topic.
+  push: { title: string; body: string; deep_link?: string | null; primary_topic?: string | null } | null;
   poster: GatePosterShape;
   liveHadith: GateHadithShape | null;
   liveDuas: Map<string, GateLiveDuaShape> | Record<string, GateLiveDuaShape>;
@@ -3659,10 +4439,30 @@ export function gateEvalFabricatedClaimsDetection(input: GateInputShape): GateVa
     }
     liveTexts.push(live.bengali);
   }
+  // Push Notification Engine (Phase B): the hadith's own topic
+  // (topic_bn) is source wording — a claim word inside the topic
+  // (e.g. "সওয়াব" in a topic "সওয়াবের কাজ") is the hadith's own
+  // topic, not an invented claim.
+  if (input.liveHadith?.topic_bn) liveTexts.push(input.liveHadith.topic_bn);
   const texts: Array<{ where: string; text: string }> = input.cards.map((c) => ({ where: `card ${c.recordRef}`, text: c.bengali }));
   if (input.push) {
     texts.push({ where: "push title", text: input.push.title });
     texts.push({ where: "push body", text: input.push.body });
+  }
+  // Push Notification Engine (Phase B): the clickbait blocklist
+  // (promise / urgency / curiosity-bait phrasing) fails even when
+  // the phrase is in the hadith — a notification must never promise
+  // a reward or bait a click, whatever the source says.
+  if (input.push) {
+    for (const where of ["push title", "push body"] as const) {
+      const text = where === "push title" ? input.push.title : input.push.body;
+      if (!text) continue;
+      for (const re of CLICKBAIT_PATTERNS) {
+        if (re.test(text)) {
+          return gateFail(id, `${where}: clickbait pattern hit "${re.source}" — blocked even when present in the source`);
+        }
+      }
+    }
   }
   const noted: string[] = [];
   for (const { where, text } of texts) {
@@ -3756,6 +4556,74 @@ export function gateEvalBengaliReadabilityImageQuality(input: GateInputShape): G
   if (!input.push || !hasText(input.push.title) || !hasText(input.push.body)) {
     return gateFail(id, "push title/body empty — nothing readable to send");
   }
+  // Push Notification Engine (Phase B): the push-text checks. These
+  // run in text-only fallback mode too (the push IS the publication
+  // there). A failure here HOLDs the row — never send a bad title.
+  const title = input.push.title;
+  const body = input.push.body;
+  // 1. Title length: 3-12 words.
+  const titleWords = pushTitleWordCount(title);
+  if (titleWords < 3 || titleWords > 12) {
+    return gateFail(id, `push title is ${titleWords} words (must be 3-12)`);
+  }
+  // 2. Bengali quality: no Latin letters, no double spaces.
+  if (!isBengaliOnlyText(title) || !isBengaliOnlyText(body)) {
+    return gateFail(id, "push title/body contains Latin letters");
+  }
+  if (title.includes("  ") || body.includes("  ")) {
+    return gateFail(id, "push title/body contains double spaces");
+  }
+  // 3. Complete body: ends in a sentence-ending punctuation mark,
+  // and never over 120 chars.
+  if (!/[।?!]\s*$/.test(body)) {
+    return gateFail(id, "push body does not end in a complete sentence (।/?/!)");
+  }
+  if (body.length > 120) {
+    return gateFail(id, `push body is ${body.length} chars (max 120)`);
+  }
+  // 4. Stored primary topic (D4): the push must carry the topic it
+  // was generated from. A row planned before the engine carries
+  // none and fails closed.
+  const primaryTopic = input.push.primary_topic;
+  if (typeof primaryTopic !== "string" || !TOPICS.some((t) => t.id === primaryTopic)) {
+    return gateFail(id, "push primary_topic is missing or not a known topic");
+  }
+  // 5. Topic-match: the title must contain a keyword from the
+  // hadith's topic (the topic text's own words, or the classified
+  // topic's Bengali keywords).
+  const topicText = (input.liveHadith?.topic_bn ?? "").trim() || topicById(primaryTopic as TopicId).labelBn;
+  const keywords = pushTopicKeywords(topicText, primaryTopic as TopicId);
+  if (!keywords.some((k) => title.includes(k))) {
+    return gateFail(id, "push title does not contain a topic keyword (topic mismatch)");
+  }
+  // 6. Deep link: must be the specific Hadith Detail Page, and the
+  // slug must be this hadith's slug. A generic book page FAILS.
+  const deepLink = typeof input.push.deep_link === "string" ? input.push.deep_link : "";
+  const liveSlug = input.liveHadith?.slug ?? null;
+  if (!liveSlug) {
+    return gateFail(id, "live hadith has no slug — no hadith-specific deep link is possible");
+  }
+  if (deepLink !== `/hadith/h/${liveSlug}` && !deepLink.startsWith(`/hadith/h/${liveSlug}?`)) {
+    return gateFail(id, `push deep_link ${JSON.stringify(deepLink)} is not the hadith's detail page /hadith/h/${liveSlug}`);
+  }
+  // 7. Thumbnail consistency: when a thumbnail is present, its scene
+  // must belong to the stored topic (the thumbnail is cut from the
+  // scene asset of the stored scene). No thumbnail (Text Only)
+  // skips this check.
+  const posterUrls = input.poster.urls;
+  const thumbnailUrl = posterUrls !== null && posterUrls !== undefined && typeof posterUrls === "object"
+    ? (posterUrls as Record<string, unknown>)["thumbnail"]
+    : undefined;
+  if (typeof thumbnailUrl === "string" && thumbnailUrl.length > 0) {
+    const sceneId = input.poster.sceneId;
+    if (typeof sceneId !== "string" || sceneId.length === 0) {
+      return gateFail(id, "a thumbnail is present but poster_scene_id is missing — the scene cannot be verified");
+    }
+    const inTopic = conceptsForTopic(primaryTopic as TopicId).some((c) => c.sceneId === sceneId);
+    if (!inTopic) {
+      return gateFail(id, `thumbnail scene ${sceneId} does not belong to topic ${primaryTopic}`);
+    }
+  }
   return gateOk(id, input.textOnlyFallback === true
     ? "text-only fallback: no poster; push title/body present"
     : "poster QC passed for these cards; push title/body present (fit is render-time evidence)");
@@ -3787,6 +4655,24 @@ export function gateEvalDuplicatePrevention(input: GateInputShape): GateValidati
       if (typeof c.recordRef === "string" && refs.has(c.recordRef)) {
         return gateFail(id, `card ${c.recordRef} already published in card_cycle ${cardCycle} (${r.kolkata_date})`);
       }
+    }
+  }
+  // Push Notification Engine (Phase B): 14-day title history. An
+  // exact repeat of a title sent in the last 14 days FAILS, and a
+  // title with the same sentence structure (same generated variant)
+  // as the immediately previous day's title FAILS — the notification
+  // must not look like yesterday's. Legacy titles (the pre-engine
+  // fixed template) have no variant, so the structure check skips
+  // them.
+  if (input.push && hasText(input.push.title)) {
+    const { recentTitles, previousTitle } = extractRecentPushTitles(input.history, input.kolkataDate);
+    if (recentTitles.includes(input.push.title)) {
+      return gateFail(id, "push title repeats a title sent in the last 14 days");
+    }
+    const prevVariant = previousTitle ? detectPushTitleVariant(previousTitle) : null;
+    const thisVariant = detectPushTitleVariant(input.push.title);
+    if (prevVariant !== null && thisVariant !== null && prevVariant === thisVariant) {
+      return gateFail(id, `push title uses the same variant (${thisVariant}) as the previous day's title`);
     }
   }
   return gateOk(id, `no duplicate publication for ${input.kolkataDate}; hadith + ${refs.size} card(s) unused in cycles ${hadithCycle}/${cardCycle}`);
@@ -4084,10 +4970,13 @@ async function runPublishGate(
   let liveHadith: GateHadithShape | null = null;
   if (hadithId) {
     const { data } = await svc.from("hadiths")
-      .select("id, book_key, chapter_id, hadith_number, arabic, bengali")
+      // Push Notification Engine (Phase B): slug + topic_bn feed the
+      // V6 deep-link and topic-match checks (the gate must see the same
+      // grounding the title generator used).
+      .select("id, book_key, chapter_id, hadith_number, arabic, bengali, topic_bn, lessons_bn, slug")
       .eq("id", hadithId)
       .maybeSingle();
-    const h = data as { id: string; book_key: string; chapter_id: number | null; hadith_number: number; arabic: string; bengali: string | null } | null;
+    const h = data as { id: string; book_key: string; chapter_id: number | null; hadith_number: number; arabic: string; bengali: string | null; topic_bn: string | null; lessons_bn: string[] | null; slug: string | null } | null;
     if (h) {
       // The hadiths table carries no English column (planDay selects
       // the same six columns) — the gate's bn/en mismatch check does
@@ -4111,7 +5000,9 @@ async function runPublishGate(
     }
   }
   const { data: pubs } = await svc.from("daily_content_publications")
-    .select("kolkata_date, hadith_ref, cards, poster_scene_id, hadith_cycle, card_cycle")
+    // Push Notification Engine (Phase B): `push` feeds the V7
+    // 14-day title-history check (exact repeat + same structure).
+    .select("kolkata_date, hadith_ref, cards, poster_scene_id, hadith_cycle, card_cycle, push")
     .eq("status", "published")
     .order("kolkata_date", { ascending: false })
     .limit(500);
@@ -4136,6 +5027,10 @@ async function runPublishGate(
     ? {
         title: typeof storedPush.title === "string" ? storedPush.title : "",
         body: typeof storedPush.body === "string" ? storedPush.body : "",
+        // Push Notification Engine (Phase B): the deep link + the
+        // stored primary topic feed the V6 checks.
+        deep_link: typeof storedPush.deep_link === "string" ? storedPush.deep_link : null,
+        primary_topic: typeof storedPush.primary_topic === "string" ? storedPush.primary_topic : null,
       }
     : null;
   return evaluateAutonomousGate({
@@ -4263,14 +5158,26 @@ async function publishPlanned(svc: Svc, kolkataDate: string): Promise<Response> 
       return jsonResponse({ ok: false, error: e instanceof Error ? e.message : String(e) }, 500);
     }
   }
-  // set_poster already sets push.image_url; re-derive it from the
-  // finalized poster_url so the first send carries the image even if
-  // the stored push predates finalization. In text-only fallback
-  // mode the push is forced image_url null (defense in depth — a
-  // quarantined row's stored push already carries null).
-  const pushForSend = fallback
-    ? { ...storedPush, image_url: null } as PushPayload
-    : { ...storedPush, image_url: pub.poster_url } as PushPayload;
+  // Push Notification Engine (Phase B, D1): the push image is the
+  // topic thumbnail, re-derived from the stored poster_urls so the
+  // first send carries it even if the stored push predates
+  // finalization. No thumbnail = Text Only (image_url null) — the
+  // notification never blocks on a missing thumbnail. In text-only
+  // fallback mode the push is forced image_url null (defense in
+  // depth — a quarantined row's stored push already carries null).
+  // buildPushSendPayload adds the send-time attribution
+  // (publication_id, event_url, ?push= deep link).
+  const thumbnailUrl = pub.poster_urls !== null
+    && typeof pub.poster_urls === "object"
+    && typeof (pub.poster_urls as Record<string, unknown>)["thumbnail"] === "string"
+    ? (pub.poster_urls as Record<string, unknown>)["thumbnail"] as string
+    : null;
+  const pushForSend = buildPushSendPayload(
+    (fallback
+      ? { ...storedPush, image_url: null }
+      : { ...storedPush, image_url: thumbnailUrl }) as Record<string, unknown>,
+    pub.id,
+  ) as PushPayload;
   try {
     const result = await sendAndPublish(svc, pub.id, pushForSend);
     return jsonResponse({ ok: true, kolkata_date: kolkataDate, publication_id: result.publication_id, delivery: result.delivery, ...(fallback ? { fallback: "text_only" } : {}) });
@@ -5284,6 +6191,14 @@ Deno.serve(async (req: Request) => {
   // constructing it before the auth check changes nothing.
   if (body.action === "opt_out" || body.action === "opt_in" || body.action === "status") {
     return handlePreferenceAction(svc, body);
+  }
+  // Push Notification Engine (Phase B): record a notification
+  // interaction. Routed BEFORE the CRON-secret gate like the
+  // preference actions: the browser / service worker calls this with
+  // the anon key, never with the CRON secret. The handler validates
+  // the input and inserts via the service role.
+  if (body.action === "record_notification_event") {
+    return handleRecordNotificationEvent(svc, body);
   }
   // Phase 6 — admin settings writes (Mode A/B + per-channel
   // switches). Routed BEFORE the CRON-secret gate like the preference

@@ -148,6 +148,53 @@ const HadithDetailPage = () => {
     };
   }, [slug]);
 
+  // Push Notification Engine (Phase B): when the page is opened from
+  // a push notification (?push=<publicationId>), report the open and
+  // (after 10 s on the page) the read, for CTR. Best effort only —
+  // a failure here must never break the page. The device id is read
+  // from localStorage (the page can read it; the service worker
+  // cannot, which is why the worker mirrors it to IndexedDB). The
+  // Edge Function dedupes identical events within a minute, so a
+  // re-report from navigating between hadiths cannot inflate counts.
+  useEffect(() => {
+    let cancelled = false;
+    let readTimer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const publicationId = params.get("push");
+      if (!publicationId) return;
+      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(publicationId)) return;
+      const deviceId = localStorage.getItem("noor_device_id") ?? null;
+      const deepLink = window.location.pathname + window.location.search;
+      const report = (eventType: "open" | "read") => {
+        supabase.functions
+          .invoke("daily-content", {
+            body: {
+              action: "record_notification_event",
+              publication_id: publicationId,
+              event_type: eventType,
+              device_id: deviceId,
+              deep_link: deepLink,
+            },
+          })
+          .catch(() => {
+            // Best effort — ignore.
+          });
+      };
+      report("open");
+      // "Read" = the user stayed on the page for 10 s (still here).
+      readTimer = setTimeout(() => {
+        if (!cancelled) report("read");
+      }, 10_000);
+    } catch {
+      // Best effort — ignore.
+    }
+    return () => {
+      cancelled = true;
+      if (readTimer) clearTimeout(readTimer);
+    };
+  }, [slug]);
+
   const bookLabel = hadith ? BOOK_LABEL_BN[hadith.book_key] ?? hadith.book_key : "";
 
   const heading = useMemo(() => {
