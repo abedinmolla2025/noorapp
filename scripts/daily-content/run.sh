@@ -56,6 +56,8 @@ echo "== edge-function regression tests (real edge code, stubbed deps) =="
 node scripts/daily-content/edge-tests.mjs
 echo "== service-worker push tests (real public/sw.js, stubbed self) =="
 node scripts/daily-content/sw-tests.mjs
+echo "== push notification engine tests (real edge code, stubbed deps + AI fetch mock) =="
+node scripts/daily-content/push-title-tests.mjs
 echo "== facebook page publication tests (real edge code, mocked Graph API) =="
 node supabase/functions/daily-content/facebook.test.mjs
 echo "== split-flow self-healing tests (real edge code, stubbed deps) =="
@@ -76,5 +78,5 @@ echo "== recommend function tests (real recommend function, stubbed deps) =="
 node supabase/functions/recommend-daily-content/recommend-daily-content.test.mjs
 echo "== dry-run (plan only) =="
 node scripts/daily-content/dry-run.mjs
-rm -rf scripts/daily-content/.out scripts/daily-content/.out-cal
+rm -rf scripts/daily-content/.out scripts/daily-content/.out-cal scripts/daily-content/.out-push
 echo "== daily-content verification complete =="

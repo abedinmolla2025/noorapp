@@ -159,7 +159,7 @@ const todayKolkata = () => {
   return `${get("year")}-${get("month")}-${get("day")}`;
 };
 
-const hadithRow = (over = {}) => ({ id: "h1", book_key: "bukhari", chapter_id: 1, hadith_number: 1, arabic: "ARABIC-H", bengali: "BENGALI-H", ...over });
+const hadithRow = (over = {}) => ({ id: "h1", book_key: "bukhari", chapter_id: 1, hadith_number: 1, arabic: "ARABIC-H", bengali: "BENGALI-H", slug: "bukhari-1-1", topic_bn: "দৈনন্দিন জীবন", lessons_bn: ["দৈনন্দিন জীবনে সৎ থাকতে হবে।"], ...over });
 const duaRow = (slug, over = {}) => ({
   id: `dua-${slug}`, slug, title: `TITLE-${slug}`, title_en: null,
   content: `BENGALI-${slug}`, content_arabic: `ARABIC-${slug}`,
@@ -171,12 +171,25 @@ const token = (id, deviceId) => ({
   platform: "web", enabled: true, device_id: deviceId,
 });
 const pushPayload = () => ({
-  title: "TITLE", body: "BODY", deep_link: "/hadith",
+  // Push Notification Engine (Phase B): the fixture push must be a
+  // real, gate-passing push (Bengali title 3-12 words, complete body,
+  // known primary_topic, hadith-specific deep link). The live hadith
+  // h1 has slug "bukhari-1-1" and topic_bn "দৈনন্দিন জীবন" (see
+  // hadithRow). A stub title/body would fail the edge gate's V6 and
+  // hold every publish-path test that uses this fixture. The
+  // primary_topic "intentions" matches the chapter-1 classification
+  // and the "intention-sunrise" scene used below.
+  title: "দৈনন্দিন জীবনে সৎ থাকার শিক্ষা", body: "দৈনন্দিন জীবনে সৎ থাকতে হবে।",
+  deep_link: "/hadith/h/bukhari-1-1", primary_topic: "intentions",
   icon: "https://www.noorapp.in/notification-icon.png",
   badge: "https://www.noorapp.in/badge-icon.png", image_url: null,
 });
 const posterUrlFor = (date) =>
   `http://stub/storage/v1/object/public/daily-content-posters/${date}/portrait.png`;
+// Push Notification Engine (Phase B, D1): the push image is the topic
+// thumbnail, not the full poster.
+const thumbnailUrlFor = (date) =>
+  `http://stub/storage/v1/object/public/daily-content-posters/${date}/thumbnail.jpg`;
 
 async function stage(env) {
   const stageDir = mkdtempSync(join(tmpdir(), "tof-daily-"));
@@ -256,13 +269,14 @@ const quarantinedRow = (over = {}) => plannedRow({
 });
 const passedPosterRow = (over = {}) => {
   const url = posterUrlFor(todayKolkata());
+  const thumb = thumbnailUrlFor(todayKolkata());
   return plannedRow({
     poster_qc_status: "passed", poster_url: url,
-    poster_urls: { portrait: url },
+    poster_urls: { portrait: url, thumbnail: thumb },
     poster_asset_id: `poster:${todayKolkata()}`,
     poster_storage_path: `daily-content-posters/${todayKolkata()}/portrait.png`,
     poster_checksum: "a".repeat(64),
-    poster_checksums: { portrait: "a".repeat(64) },
+    poster_checksums: { portrait: "a".repeat(64), thumbnail: "b".repeat(64) },
     poster_scene_id: "intention-sunrise",
     poster_generated_at: `${todayKolkata()}T02:00:00.000Z`,
     ...over,
@@ -322,8 +336,9 @@ const passedPosterRow = (over = {}) => {
     assert.equal(calls.length, 0, "a gate-held row sends nothing");
   });
 
-  await checkAsync("publish_planned on a poster-passed row + flag on -> publishes WITH the poster, no fallback marker", async () => {
+  await checkAsync("publish_planned on a poster-passed row + flag on -> publishes WITH the thumbnail, no fallback marker", async () => {
     const url = posterUrlFor(todayKolkata());
+    const thumb = thumbnailUrlFor(todayKolkata());
     const svc = makeSvc({ ...flagSeed(), publications: [passedPosterRow()] });
     stubs.holder.svc = svc;
     const calls = setWebpush(stubs, () => ({ statusCode: 201 }));
@@ -334,7 +349,9 @@ const passedPosterRow = (over = {}) => {
     assert.equal(svc.tables.daily_content_publications[0].status, "published");
     assert.equal(calls.length, 1);
     const sentPayload = typeof calls[0].payload === "string" ? JSON.parse(calls[0].payload) : calls[0].payload;
-    assert.equal(sentPayload.image_url, url, "the first send carries the finalized poster image");
+    // Push Notification Engine (Phase B, D1): the push image is the
+    // topic thumbnail, not the full poster.
+    assert.equal(sentPayload.image_url, thumb, "the first send carries the topic thumbnail");
   });
 
   await checkAsync("publish_planned on a held row (1st failure) + flag on -> 409 poster_not_ready (poster retry preserved)", async () => {
@@ -415,9 +432,13 @@ const passedPosterRow = (over = {}) => {
       hadithRef: "hadith:h1",
       hadithSourceLine: "Sahih al-Bukhari, Hadith 1",
       cards: [{ kind: "hadith", recordRef: "hadith:h1", arabic: "ARABIC-H", bengali: "BENGALI-H", sourceLine: "Sahih al-Bukhari, Hadith 1" }],
-      push: { title: "TITLE", body: "BODY" },
+      // Push Notification Engine (Phase B): the fixture push must be
+      // a real, gate-passing push — the edge gate's V6 runs its
+      // push-text half even in fallback mode, so a stub title/body
+      // would fail it.
+      push: { title: "দৈনন্দিন জীবনে সৎ থাকার শিক্ষা", body: "দৈনন্দিন জীবনে সৎ থাকতে হবে।", deep_link: "/hadith/h/bukhari-1-1", primary_topic: "intentions" },
       poster: { url: null, urls: null, assetId: null, storagePath: null, checksum: null, checksums: null, sceneId: null, qcStatus: "failed", generatedAt: null },
-      liveHadith: { id: "h1", book_key: "bukhari", chapter_id: 1, hadith_number: 1, arabic: "ARABIC-H", bengali: "BENGALI-H", english: null },
+      liveHadith: { id: "h1", book_key: "bukhari", chapter_id: 1, hadith_number: 1, arabic: "ARABIC-H", bengali: "BENGALI-H", english: null, slug: "bukhari-1-1", topic_bn: "দৈনন্দিন জীবন", lessons_bn: ["দৈনন্দিন জীবনে সৎ থাকতে হবে।"] },
       liveDuas: {},
       history: [],
       historyRecords: new Map(),

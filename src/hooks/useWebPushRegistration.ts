@@ -19,11 +19,53 @@ const PUSH_MIGRATION_V2_KEY = "noor_push_migration_v2";
 
 function getOrCreateDeviceId(): string {
   const existing = localStorage.getItem(DEVICE_ID_KEY);
-  if (existing) return existing;
+  if (existing) {
+    mirrorDeviceIdToIndexedDB(existing);
+    return existing;
+  }
 
   const next = crypto.randomUUID();
   localStorage.setItem(DEVICE_ID_KEY, next);
+  mirrorDeviceIdToIndexedDB(next);
   return next;
+}
+
+// Push Notification Engine (Phase B): the service worker cannot read
+// localStorage, so the device id is mirrored into IndexedDB (db
+// "noor-push", store "kv", key "device_id") where the worker can read
+// it for the click/dismiss beacon. Best effort only — a failure here
+// must never break registration, and a missing value just means the
+// beacon records an anonymous interaction.
+function mirrorDeviceIdToIndexedDB(deviceId: string): void {
+  try {
+    if (typeof indexedDB === "undefined") return;
+    const req = indexedDB.open("noor-push", 1);
+    req.onupgradeneeded = () => {
+      if (!req.result.objectStoreNames.contains("kv")) {
+        req.result.createObjectStore("kv");
+      }
+    };
+    req.onsuccess = () => {
+      try {
+        const db = req.result;
+        if (!db.objectStoreNames.contains("kv")) {
+          db.close();
+          return;
+        }
+        const tx = db.transaction("kv", "readwrite");
+        tx.objectStore("kv").put(deviceId, "device_id");
+        tx.oncomplete = () => db.close();
+        tx.onerror = () => db.close();
+      } catch {
+        // Best effort — ignore.
+      }
+    };
+    req.onerror = () => {
+      // Best effort — ignore.
+    };
+  } catch {
+    // Best effort — ignore.
+  }
 }
 
 function urlBase64ToUint8Array(base64String: string) {

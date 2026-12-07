@@ -55,11 +55,13 @@ const adminEmail = arg("--admin-email");
 const adminPassword = arg("--admin-password");
 
 if (!file || !objectPath || !supabaseUrl || !anonKey || !adminEmail || !adminPassword) {
-  console.error("usage: upload-poster.mjs --file <png> --object-path <date/format.png> --supabase-url <url> --anon-key <key> --admin-email <email> --admin-password <password>");
+  console.error("usage: upload-poster.mjs --file <png|jpg> --object-path <date/format.png|thumbnail.jpg> --supabase-url <url> --anon-key <key> --admin-email <email> --admin-password <password>");
   process.exit(2);
 }
-if (!/^\d{4}-\d{2}-\d{2}\/(compare\/[abc]-(portrait|square|wide|story)\.png|(portrait|square|wide|story)(-p[2-3])?\.png)$/.test(objectPath)) {
-  console.error("object-path must be <YYYY-MM-DD>/<portrait|square|wide|story>[-p2|-p3].png or <YYYY-MM-DD>/compare/<a|b|c>-<format>.png");
+// Push Notification Engine (Phase B): `<date>/thumbnail.jpg` is the
+// 1024x512 topic thumbnail (JPEG, D1) the push notification carries.
+if (!/^\d{4}-\d{2}-\d{2}\/(compare\/[abc]-(portrait|square|wide|story)\.png|(portrait|square|wide|story)(-p[2-3])?\.png|thumbnail\.jpg)$/.test(objectPath)) {
+  console.error("object-path must be <YYYY-MM-DD>/<portrait|square|wide|story>[-p2|-p3].png, <YYYY-MM-DD>/thumbnail.jpg, or <YYYY-MM-DD>/compare/<a|b|c>-<format>.png");
   process.exit(2);
 }
 
@@ -67,7 +69,13 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function uploadOnce() {
   const bytes = fs.readFileSync(file);
-  if (bytes.length < 20000) throw new Error(`poster_too_small:${bytes.length} bytes`);
+  // Push Notification Engine (Phase B): the thumbnail is a JPEG and
+  // is far smaller than a PNG poster, so the sanity floor is lower
+  // for JPEGs (5 KB) than for PNGs (20 KB). A file under its floor
+  // is almost certainly corrupt or blank.
+  const isJpeg = /\.jpe?g$/i.test(objectPath);
+  const minBytes = isJpeg ? 5000 : 20000;
+  if (bytes.length < minBytes) throw new Error(`poster_too_small:${bytes.length} bytes`);
   const checksum = crypto.createHash("sha256").update(bytes).digest("hex");
 
   const supabase = createClient(supabaseUrl, anonKey, {
@@ -84,7 +92,8 @@ async function uploadOnce() {
 
   const { error: uploadError } = await supabase.storage
     .from("daily-content-posters")
-    .upload(objectPath, bytes, { contentType: "image/png", upsert: true });
+    // Push Notification Engine (Phase B): the thumbnail is a JPEG.
+    .upload(objectPath, bytes, { contentType: isJpeg ? "image/jpeg" : "image/png", upsert: true });
   if (uploadError) throw new Error(`storage_upload_failed:${uploadError.message}`);
 
   const { data: pub } = supabase.storage.from("daily-content-posters").getPublicUrl(objectPath);
