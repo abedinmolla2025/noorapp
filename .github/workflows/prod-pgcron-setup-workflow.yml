@@ -1,0 +1,181 @@
+name: Production pg_cron Setup — daily trigger 19:30 IST (manual)
+
+# Sets up the system-level daily trigger on PRODUCTION (noor-backend,
+# llicfiepatzgllmjhzbw): pg_cron + pg_net call the daily-content function
+# every day at 14:00 UTC = 19:30 IST with {"plan_only": true}, so the
+# system itself starts the daily publish — no Muse, no GitHub alarm.
+# Proven on rehearsal first (run 47788888618, VERDICT PASS).
+#
+# This workflow does NOT publish, does NOT render a poster, and does NOT
+# send push. The plan_only call only plans (today is already published,
+# so it dedupes). The GitHub daily cron (19:30 IST) and the 15-min retry
+# tick stay as backstop. The first pg_cron-driven publish is tomorrow
+# (2026-12-08) at ~19:30 IST.
+#
+# Owner approved production application on 2026-12-07 ("হ্যাঁ, production-এ
+# লাগাও"). Manual dispatch only, with confirm=true.
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: 'Type true to set up the production pg_cron daily trigger'
+        required: true
+        default: "false"
+
+jobs:
+  prod-pgcron-setup:
+    if: ${{ inputs.confirm == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      PROJECT_REF: llicfiepatzgllmjhzbw
+      FUNCTION_URL: https://llicfiepatzgllmjhzbw.supabase.co/functions/v1/daily-content
+      VAULT_NAME: prod-dc-cron-20261207
+      JOB_NAME: prod-daily-content-1930
+      JOB_SCHEDULE: "0 14 * * *"
+    steps:
+      - name: Validate inputs and secrets
+        run: |
+          if [ -z "${{ secrets.SUPABASE_ACCESS_TOKEN }}" ]; then
+            echo "SUPABASE_ACCESS_TOKEN is not set as a repository secret."
+            exit 1
+          fi
+          if [ -z "${{ secrets.PROD_CRON_SECRET }}" ]; then
+            echo "PROD_CRON_SECRET is not set as a repository secret."
+            exit 1
+          fi
+
+      - name: Set up production pg_cron daily trigger
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+          PROD_CRON_SECRET: ${{ secrets.PROD_CRON_SECRET }}
+        run: |
+          python3 - <<'PYEOF'
+          import json, os, sys, time, urllib.request, urllib.error
+          from datetime import datetime, timezone
+
+          TOKEN = os.environ["SUPABASE_ACCESS_TOKEN"]
+          CRON_SECRET = os.environ["PROD_CRON_SECRET"]
+          REF = os.environ["PROJECT_REF"]
+          FN_URL = os.environ["FUNCTION_URL"]
+          VAULT_NAME = os.environ["VAULT_NAME"]
+          JOB_NAME = os.environ["JOB_NAME"]
+          JOB_SCHEDULE = os.environ["JOB_SCHEDULE"]
+          API = f"https://api.supabase.com/v1/projects/{REF}/database/query"
+
+          def sql(q, label, show_result=True, limit=3000):
+              body = json.dumps({"query": q}).encode()
+              req = urllib.request.Request(API, data=body, method="POST",
+                  headers={"Authorization": f"Bearer {TOKEN}",
+                           "Content-Type": "application/json"})
+              try:
+                  with urllib.request.urlopen(req, timeout=60) as r:
+                      print(f"HTTP: {r.status}")
+                      res = json.load(r)
+              except urllib.error.HTTPError as e:
+                  print(f"HTTP: {e.code}")
+                  print("FAILED:", e.read().decode()[:500])
+                  return None
+              print(f"--- {label} ---")
+              if show_result:
+                  print(json.dumps(res, ensure_ascii=False)[:limit])
+              return res
+
+          def esc(v):
+              return v.replace("'", "''")
+
+          # The exact call the production job will make (plan_only body).
+          # pg_net's default timeout is 5s; the function (cold start +
+          # plan work) takes longer — the rehearsal proof got
+          # "Timeout of 5000 ms reached" at 5s and PASSED at 30s.
+          HTTP_POST_SQL = (
+              "SELECT net.http_post("
+              f"url := '{FN_URL}', "
+              "headers := jsonb_build_object('Content-Type', 'application/json', "
+              "'Authorization', 'Bearer ' || "
+              f"(SELECT decrypted_secret FROM vault.decrypted_secrets WHERE name = '{VAULT_NAME}')), "
+              "body := '{\"plan_only\": true}'::jsonb, "
+              "timeout_milliseconds => 30000) AS request_id"
+          )
+
+          # ---- A. Extensions (production) ----
+          r = sql("CREATE EXTENSION IF NOT EXISTS pg_cron;", "A1 enable pg_cron")
+          if r is None: sys.exit(1)
+          r = sql("CREATE EXTENSION IF NOT EXISTS pg_net;", "A2 enable pg_net")
+          if r is None: sys.exit(1)
+          r = sql("SELECT extname FROM pg_extension WHERE extname IN ('pg_cron','pg_net') ORDER BY 1;",
+                  "A3 verify extensions")
+          names = sorted([row["extname"] for row in (r or [])])
+          if names != ["pg_cron", "pg_net"]:
+              print("EXTENSIONS MISSING:", names); sys.exit(1)
+          print("A OK: pg_cron + pg_net present on production.")
+
+          # ---- B. Vault secret (create once; reuse if it already exists) ----
+          # Value comes from the repo secret PROD_CRON_SECRET, which matches
+          # the production function's DAILY_CONTENT_CRON_SECRET env var.
+          # (There is no vault.delete_secret SQL function, so an existing
+          # secret is reused.)
+          r = sql(f"SELECT id FROM vault.secrets WHERE name = '{VAULT_NAME}';",
+                  "B1 check existing Vault secret", show_result=False)
+          if r is None: sys.exit(1)
+          if r:
+              print("B1: Vault secret already exists — reusing it (same repo secret).")
+          else:
+              r = sql(f"SELECT vault.create_secret('{esc(CRON_SECRET)}', '{VAULT_NAME}');",
+                      "B3 create Vault secret (value never printed)", show_result=False)
+              if r is None: sys.exit(1)
+          r = sql(f"SELECT id, name FROM vault.secrets WHERE name = '{VAULT_NAME}';",
+                  "B4 verify Vault secret (name only)")
+          if not r:
+              print("VAULT SECRET NOT CREATED"); sys.exit(1)
+          print("B OK: Vault secret stored (id shown, value never shown).")
+
+          # ---- C. Direct pg_net test (plan_only) on production ----
+          # Today (2026-12-07) is already published (Bukhari 6530), so this
+          # dedupes: it plans nothing new, publishes nothing, sends no push.
+          # A 200 proves the Vault secret + function + pg_net all work.
+          r = sql(HTTP_POST_SQL, "C1 direct pg_net http_post (plan_only)", show_result=False)
+          if r is None: sys.exit(1)
+          req_id = r[0]["request_id"]
+          print("C1 request_id:", req_id)
+          got = None
+          for attempt in range(12):
+              time.sleep(5)
+              rr = sql(f"SELECT id, status_code, left(content::text, 200) AS snippet "
+                       f"FROM net._http_response WHERE id = {req_id};",
+                       f"C2 poll response (attempt {attempt+1})", show_result=False)
+              if rr and rr[0].get("status_code") is not None:
+                  got = rr[0]; break
+          if got is None:
+              print("C FAIL: no HTTP response recorded for the direct call."); sys.exit(1)
+          print("C2 response:", json.dumps(got, ensure_ascii=False)[:600])
+          if got.get("status_code") != 200:
+              print("C FAIL: direct call did not return 200."); sys.exit(1)
+          print("C OK: pg_net delivered the call; production function answered 200.")
+
+          # ---- D. Create the permanent daily job (19:30 IST) ----
+          # If a job with this name already exists, remove it first so the
+          # schedule is exactly the one approved (idempotent re-run).
+          r = sql(f"SELECT jobid FROM cron.job WHERE jobname = '{JOB_NAME}';",
+                  "D0 check existing job", show_result=False)
+          if r is None: sys.exit(1)
+          if r:
+              rr = sql(f"SELECT cron.unschedule('{JOB_NAME}');", "D0b remove old job")
+              if rr is None: sys.exit(1)
+              print("D0b: removed an existing job with the same name.")
+          r = sql(f"SELECT cron.schedule('{JOB_NAME}', '{JOB_SCHEDULE}', $${HTTP_POST_SQL}$$);",
+                  "D1 create permanent daily job (0 14 * * * = 19:30 IST)", show_result=False)
+          if r is None: sys.exit(1)
+          r = sql(f"SELECT jobid, jobname, schedule, active FROM cron.job WHERE jobname = '{JOB_NAME}';",
+                  "D2 verify job listed (schedule + active)")
+          if not r:
+              print("D FAIL: job not listed."); sys.exit(1)
+          if r[0].get("schedule") != JOB_SCHEDULE or r[0].get("active") is not True:
+              print("D FAIL: job schedule/active mismatch:", r); sys.exit(1)
+          print(f"D OK: job {r[0]['jobid']} '{JOB_NAME}' active, schedule '{JOB_SCHEDULE}' (14:00 UTC = 19:30 IST, daily).")
+
+          print("VERDICT: PASS — production pg_cron daily trigger is live.")
+          print("First pg_cron-driven publish: tomorrow (2026-12-08) ~19:30 IST.")
+          print("GitHub daily cron (19:30 IST) and the 15-min retry tick stay as backstop.")
+          PYEOF
