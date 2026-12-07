@@ -1,0 +1,122 @@
+name: Rehearsal Push Engine — clear stale push (manual)
+
+# Clear the stale stored push on rehearsal row
+# 063ac3b0-7a1b-4d6a-815b-4cda46e828c7 (2026-12-07, hadith
+# bukhari-81-6530) so the next plan regenerates it with the new
+# push engine. Phase C defect (2026-12-07): the row was planned
+# before the Push Engine, so its stored push is the OLD fixed
+# template ("📿 আজকের হাদিস — Sahih al-Bukhari, Hadith 6530",
+# Latin letters, generic book-page deep link, no primary_topic).
+# The "resume a crashed run" path adopted it blindly and the QC
+# gate held the row (verified by diagnostic run 47819695868).
+#
+# This workflow does ONE targeted UPDATE and nothing else:
+#   UPDATE daily_content_publications SET push = NULL
+#   WHERE id = '063ac3b0-...' AND kolkata_date = '2026-12-07'
+#   AND status = 'planned';
+# It does NOT clear the poster, the cards, the hadith, or any
+# other row. It does NOT plan, publish, or send anything.
+# Rehearsal project only (cazdbxxffvdnsdatjsrx). Manual dispatch
+# only. No production path anywhere in this file.
+#
+# It runs three steps:
+#   1. Pre-state SELECT — shows the row's current push (proves the
+#      stale template is the one being cleared).
+#   2. The targeted UPDATE (push = NULL on that row only).
+#   3. Post-state SELECT + verification — the run FAILS unless the
+#      row is still planned, still hadith:bukhari-81-6530, and its
+#      push is now NULL.
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: 'Type true to clear the stale push on rehearsal row 063ac3b0 (2026-12-07)'
+        required: true
+        default: "false"
+
+jobs:
+  clear-stale-push:
+    if: ${{ inputs.confirm == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      PROJECT_REF: cazdbxxffvdnsdatjsrx
+      ROW_ID: 063ac3b0-7a1b-4d6a-815b-4cda46e828c7
+    steps:
+      - name: Validate inputs and secrets
+        run: |
+          if [ -z "${{ secrets.SUPABASE_ACCESS_TOKEN }}" ]; then
+            echo "SUPABASE_ACCESS_TOKEN is not set as a repository secret."
+            exit 1
+          fi
+
+      - name: Clear stale push on row 063ac3b0 (rehearsal only)
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+        run: |
+          python3 - <<'PYEOF'
+          import json, os, sys, urllib.request, urllib.error
+
+          TOKEN = os.environ["SUPABASE_ACCESS_TOKEN"]
+          REF = os.environ["PROJECT_REF"]
+          ROW_ID = os.environ["ROW_ID"]
+          API = f"https://api.supabase.com/v1/projects/{REF}/database/query"
+
+          def sql(q, label):
+              body = json.dumps({"query": q}).encode()
+              req = urllib.request.Request(API, data=body, method="POST",
+                  headers={"Authorization": f"Bearer {TOKEN}",
+                           "Content-Type": "application/json"})
+              try:
+                  with urllib.request.urlopen(req, timeout=60) as resp:
+                      print(f"HTTP: {resp.status}")
+                      data = json.load(resp)
+              except urllib.error.HTTPError as e:
+                  print(f"HTTP: {e.code}")
+                  print("FAILED:", e.read().decode()[:500])
+                  sys.exit(1)
+              print(f"--- {label} ---")
+              print(json.dumps(data, indent=2, ensure_ascii=False))
+              return data
+
+          # 1. Pre-state: the row's current push (proves the stale one).
+          pre = sql("SELECT id, kolkata_date, status, hadith_ref, "
+              "push->>'title' AS push_title, "
+              "push->>'deep_link' AS deep_link, "
+              "push->>'primary_topic' AS primary_topic "
+              "FROM daily_content_publications "
+              f"WHERE id = '{ROW_ID}';",
+              "PRE-STATE row 063ac3b0")
+          if not pre or pre[0].get("push_title") is None:
+              print("PRE-STATE: push is already NULL (nothing to clear) — aborting, no UPDATE run.")
+              sys.exit(1)
+
+          # 2. The single targeted UPDATE: push = NULL on that row only.
+          sql("UPDATE daily_content_publications SET push = NULL "
+              f"WHERE id = '{ROW_ID}' "
+              "AND kolkata_date = '2026-12-07' "
+              "AND status = 'planned';",
+              "UPDATE push=NULL (one row)")
+
+          # 3. Post-state + verification: the run fails unless the row
+          # is still planned, still the same hadith, and push is NULL.
+          post = sql("SELECT id, kolkata_date, status, hadith_ref, push "
+              "FROM daily_content_publications "
+              f"WHERE id = '{ROW_ID}';",
+              "POST-STATE row 063ac3b0")
+          if not post:
+              print("POST-STATE: row not found — aborting.")
+              sys.exit(1)
+          row = post[0]
+          if row.get("status") != "planned":
+              print(f"POST-STATE: status is {row.get('status')!r}, expected 'planned' — aborting.")
+              sys.exit(1)
+          if row.get("hadith_ref") != "hadith:bukhari-81-6530":
+              print(f"POST-STATE: hadith_ref is {row.get('hadith_ref')!r}, expected 'hadith:bukhari-81-6530' — aborting.")
+              sys.exit(1)
+          if row.get("push") is not None:
+              print("POST-STATE: push is NOT NULL — the clear did not take. Aborting.")
+              sys.exit(1)
+          print("CLEAR DONE — row 063ac3b0 is still planned for hadith:bukhari-81-6530 with push=NULL; the next plan will regenerate the push.")
+          PYEOF
