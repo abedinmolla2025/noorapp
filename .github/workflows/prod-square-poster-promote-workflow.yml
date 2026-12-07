@@ -1,0 +1,290 @@
+name: Production Square Poster — promote compare render + set_poster (manual)
+
+# One-off fix for the 2026-12-07 production square poster (owner-approved
+# 2026-12-07 ~19:01 IST, "হ্যাঁ, ঠিক করো").
+#
+# Background: the 2026-12-07 same-day replacement (Bukhari 5624) published
+# with a NEW portrait poster (1,606,387 B) but the square file
+# daily-content-posters/2026-12-07/square.png is still the OLD Bukhari 6530
+# image (1,183,543 B) and poster_urls has no square entry. The stock
+# production poster workflow CANNOT fix this by itself: its pre-check
+# skips idempotently when poster_qc_status='passed' AND poster_url is set
+# (the row is published with a passed portrait), and `force` bypasses ONLY
+# the quarantine skip — never the passed-poster skip. Compare mode renders
+# a square but never finalizes it onto the row.
+#
+# What was already done (safe, no row write):
+#   Compare-mode render, production poster workflow run 47832034241
+#   (formats=square, compare=true, layout=c, 2026-12-07): QC PASSED.
+#   Square PNG 1080x1080, 1,308,973 B, SHA-256
+#   d860e74fc39915a98f1b1f3a74caa1190e862e2eac304913eff5583a8f73d165,
+#   backgroundId guidance-path (same scene as the portrait), verbatimOk,
+#   no overflow (bengaliSize 20, 8 lines, spare 20.6px). Uploaded to
+#   2026-12-07/compare/c-square.png (public, HTTP 200, 1,308,973 B).
+#
+# What THIS workflow does (production, poster fields only):
+#   1. Reads the current production row (admin JWT) and verifies it is
+#      published, poster_qc_status='passed', poster_url is the portrait.
+#      Captures the pre-state (published_at, recipients 9/9) to prove
+#      no re-publish and no second push afterwards.
+#   2. Downloads the compare square PNG and verifies its size + SHA-256
+#      against the known-good values above. Any mismatch aborts.
+#   3. Uploads it to 2026-12-07/square.png via upload-poster.mjs
+#      (upsert + public-URL verification, bounded retry). If the
+#      verification fails on stale edge propagation (as the portrait
+#      did earlier today), it waits 120 s and re-checks the public URL;
+#      if the new bytes are now served, it proceeds; otherwise it
+#      FAILS WITHOUT calling set_poster (row untouched).
+#   4. Calls set_poster with force=true and the MERGED poster_urls /
+#      poster_checksums maps (existing portrait + portrait-p2 preserved,
+#      square added). force is required because the row already has a
+#      passed poster (without it set_poster is a deduped no-op).
+#      The call uses qcStatus='passed' ONLY — it NEVER calls set_poster
+#      with 'failed', so there is NO quarantine risk from this workflow.
+#   5. Re-reads the row and verifies: still published, still
+#      poster_qc_status='passed', poster_url still the portrait,
+#      poster_urls.square is the new square URL, portrait + portrait-p2
+#      still present, published_at unchanged, recipients still 9/9.
+#
+# This workflow NEVER publishes, NEVER sends a push, NEVER touches the
+# portrait poster file, and NEVER changes the published text. The daily
+# publish/push stays at 19:30 IST via the system.
+#
+# Production only. Target hardcoded to llicfiepatzgllmjhzbw.
+# Manual dispatch only.
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: 'Type true to promote the compare square render to the production square poster'
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  promote-square:
+    runs-on: ubuntu-latest
+    env:
+      PROD_URL: https://llicfiepatzgllmjhzbw.supabase.co
+      PROD_ANON_KEY: ${{ secrets.PROD_ANON_KEY }}
+      PROD_ADMIN_EMAIL: ${{ secrets.PROD_ADMIN_EMAIL }}
+      PROD_ADMIN_PASSWORD: ${{ secrets.PROD_ADMIN_PASSWORD }}
+      PROD_CRON_SECRET: ${{ secrets.PROD_CRON_SECRET }}
+      DATE: 2026-12-07
+      COMPARE_URL: https://llicfiepatzgllmjhzbw.supabase.co/storage/v1/object/public/daily-content-posters/2026-12-07/compare/c-square.png
+      EXPECTED_BYTES: "1308973"
+      EXPECTED_SHA256: d860e74fc39915a98f1b1f3a74caa1190e862e2eac304913eff5583a8f73d165
+    steps:
+      - name: Validate inputs and secrets
+        run: |
+          set -euo pipefail
+          if [ "${{ inputs.confirm }}" != "true" ]; then
+            echo "confirm must be true for a manual run; aborting."
+            exit 1
+          fi
+          for s in PROD_ANON_KEY PROD_ADMIN_EMAIL PROD_ADMIN_PASSWORD PROD_CRON_SECRET; do
+            if [ -z "${!s}" ]; then echo "$s secret is not set."; exit 1; fi
+          done
+          echo "::add-mask::$PROD_ANON_KEY"
+          echo "::add-mask::$PROD_ADMIN_PASSWORD"
+          echo "::add-mask::$PROD_CRON_SECRET"
+          echo "Inputs validated; secrets present (values never shown)."
+          echo "Target: production only (llicfiepatzgllmjhzbw), date $DATE."
+
+      - name: Checkout main code
+        uses: actions/checkout@v4
+
+      - name: Setup Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install dependencies
+        run: |
+          set -euo pipefail
+          npm ci --no-audit --no-fund
+
+      - name: Read current production row (admin) and capture pre-state
+        id: prestate
+        run: |
+          set -euo pipefail
+          mkdir -p poster-out
+          TOKEN_RESP=$(curl -s --max-time 30 -X POST "$PROD_URL/auth/v1/token?grant_type=password" \
+            -H "apikey: $PROD_ANON_KEY" -H "Content-Type: application/json" \
+            -d "{\"email\": \"$PROD_ADMIN_EMAIL\", \"password\": \"$PROD_ADMIN_PASSWORD\"}")
+          ADMIN_TOKEN=$(echo "$TOKEN_RESP" | python3 -c "
+          import json, sys
+          print(json.load(sys.stdin).get('access_token') or '')
+          ")
+          if [ -z "$ADMIN_TOKEN" ]; then echo "Admin sign-in failed."; exit 1; fi
+          echo "::add-mask::$ADMIN_TOKEN"
+          echo "$ADMIN_TOKEN" > poster-out/admin-token.txt
+          curl -s --max-time 30 "$PROD_URL/rest/v1/daily_content_publications?kolkata_date=eq.$DATE&select=id,status,hadith_ref,published_at,recipients_total,recipients_sent,poster_url,poster_urls,poster_checksum,poster_checksums,poster_scene_id,poster_asset_id,poster_storage_path,poster_qc_status" \
+            -H "apikey: $PROD_ANON_KEY" -H "Authorization: Bearer $ADMIN_TOKEN" \
+            > poster-out/row-before.json
+          python3 - <<'PYEOF'
+          import json
+          rows = json.load(open("poster-out/row-before.json"))
+          assert rows, "no publication row for 2026-12-07"
+          r = rows[0]
+          assert r.get("status") == "published", f"row status is {r.get('status')}, expected published"
+          assert r.get("poster_qc_status") == "passed", f"poster_qc_status is {r.get('poster_qc_status')}, expected passed"
+          assert r.get("hadith_ref") == "hadith:bukhari-74-5624", f"hadith_ref is {r.get('hadith_ref')}"
+          assert r.get("poster_url", "").endswith("/2026-12-07/portrait.png"), f"poster_url is {r.get('poster_url')}"
+          assert r.get("poster_scene_id") == "guidance-path", f"poster_scene_id is {r.get('poster_scene_id')}"
+          assert r.get("recipients_total") == 9 and r.get("recipients_sent") == 9, f"recipients {r.get('recipients_total')}/{r.get('recipients_sent')}, expected 9/9"
+          print("PRE-STATE OK: published 5624, portrait passed, scene guidance-path, push 9/9.")
+          print("  published_at:", r.get("published_at"))
+          print("  poster_urls keys:", sorted((r.get("poster_urls") or {}).keys()))
+          print("  poster_checksums keys:", sorted((r.get("poster_checksums") or {}).keys()))
+          PYEOF
+
+      - name: Download compare square PNG and verify size + SHA-256
+        run: |
+          set -euo pipefail
+          curl -s --max-time 60 -o poster-out/square-2026-12-07.png "$COMPARE_URL"
+          test -f poster-out/square-2026-12-07.png || { echo "compare square PNG download failed."; exit 1; }
+          ACTUAL_BYTES=$(stat -c%s poster-out/square-2026-12-07.png)
+          if [ "$ACTUAL_BYTES" != "$EXPECTED_BYTES" ]; then
+            echo "compare square size mismatch: got $ACTUAL_BYTES, expected $EXPECTED_BYTES. Aborting (row untouched)."
+            exit 1
+          fi
+          ACTUAL_SHA=$(sha256sum poster-out/square-2026-12-07.png | awk '{print $1}')
+          if [ "$ACTUAL_SHA" != "$EXPECTED_SHA256" ]; then
+            echo "compare square SHA-256 mismatch: got $ACTUAL_SHA. Aborting (row untouched)."
+            exit 1
+          fi
+          echo "Compare square PNG verified: $ACTUAL_BYTES bytes, SHA-256 matches."
+
+      - name: Upload square PNG to 2026-12-07/square.png (upsert + verify)
+        id: upload
+        run: |
+          set -euo pipefail
+          if node scripts/daily-content/poster/upload-poster.mjs \
+              --file poster-out/square-2026-12-07.png \
+              --object-path "$DATE/square.png" \
+              --supabase-url "$PROD_URL" \
+              --anon-key "$PROD_ANON_KEY" \
+              --admin-email "$PROD_ADMIN_EMAIL" \
+              --admin-password "$PROD_ADMIN_PASSWORD" > poster-out/upload-square.json; then
+            echo "Upload + verification PASSED on the first attempt."
+            cat poster-out/upload-square.json
+            echo "upload_ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Upload verification FAILED (likely stale edge propagation, as the portrait did earlier today)."
+            cat poster-out/upload-square.json || true
+            echo "Waiting 120 s for edge propagation, then re-checking the public URL..."
+            sleep 120
+            FETCHED=$(curl -s -o /dev/null -w "%{size_download}" --max-time 60 "https://llicfiepatzgllmjhzbw.supabase.co/storage/v1/object/public/daily-content-posters/2026-12-07/square.png")
+            echo "Public square URL now serves $FETCHED bytes (expected $EXPECTED_BYTES)."
+            if [ "$FETCHED" = "$EXPECTED_BYTES" ]; then
+              echo "The upload DID land; the verification was stale. Proceeding to set_poster."
+              python3 -c "
+          import hashlib, json
+          data = open('poster-out/square-2026-12-07.png','rb').read()
+          print(json.dumps({'ok': True, 'objectPath': '$DATE/square.png', 'publicUrl': 'https://llicfiepatzgllmjhzbw.supabase.co/storage/v1/object/public/daily-content-posters/$DATE/square.png', 'checksum': hashlib.sha256(data).hexdigest(), 'bytes': len(data), 'attempts': 2, 'verified_after_wait': True}))
+          " > poster-out/upload-square.json
+              cat poster-out/upload-square.json
+              echo "upload_ok=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "Public URL still does not serve the new square bytes. FAILING WITHOUT calling set_poster (row untouched, no quarantine risk)."
+              exit 1
+            fi
+          fi
+
+      - name: Call set_poster (force=true, merged maps, passed only)
+        run: |
+          set -euo pipefail
+          # Build the set_poster body from the live pre-state row (so the
+          # existing portrait + portrait-p2 entries are preserved exactly)
+          # plus the new square entry. force=true is required: without it
+          # set_poster is a deduped no-op on a row that already has a
+          # passed poster. qcStatus is 'passed' ONLY — this workflow
+          # never records a poster failure, so it cannot quarantine.
+          python3 - <<'PYEOF'
+          import json
+          row = json.load(open("poster-out/row-before.json"))[0]
+          up = json.load(open("poster-out/upload-square.json"))
+          assert up.get("ok"), up
+          urls = dict(row.get("poster_urls") or {})
+          checksums = dict(row.get("poster_checksums") or {})
+          assert "portrait" in urls, "pre-state poster_urls has no portrait entry"
+          assert "portrait" in checksums, "pre-state poster_checksums has no portrait entry"
+          urls["square"] = up["publicUrl"]
+          checksums["square"] = up["checksum"]
+          body = {
+              "action": "set_poster",
+              "kolkata_date": "2026-12-07",
+              "poster_qc_status": "passed",
+              "poster_asset_id": row["poster_asset_id"],
+              "poster_storage_path": row["poster_storage_path"],
+              "poster_url": row["poster_url"],
+              "poster_urls": urls,
+              "poster_checksum": row["poster_checksum"],
+              "poster_checksums": checksums,
+              "poster_scene_id": row["poster_scene_id"],
+              "force": True,
+          }
+          with open("poster-out/set-poster-body.json", "w") as f:
+              json.dump(body, f)
+          print("set_poster body prepared; poster_urls keys:", sorted(urls))
+          print("  square URL:", urls["square"])
+          print("  square checksum:", checksums["square"])
+          PYEOF
+          RESP=$(curl -s --max-time 60 -w '\n%{http_code}' -X POST "$PROD_URL/functions/v1/daily-content" \
+            -H 'Content-Type: application/json' \
+            -H "Authorization: Bearer $PROD_CRON_SECRET" \
+            -d @poster-out/set-poster-body.json)
+          CODE="${RESP##*$'\n'}"
+          BODY_OUT="${RESP%$'\n'*}"
+          echo "HTTP status: $CODE"
+          echo "$BODY_OUT" | head -c 2000
+          echo ""
+          [ "$CODE" = "200" ] || { echo "set_poster did not return 200."; exit 1; }
+          echo "$BODY_OUT" | python3 -c "
+          import json, sys
+          d = json.load(sys.stdin)
+          assert d.get('ok') is True, d
+          print('set_poster result:', d)
+          "
+
+      - name: Verify the row (portrait intact, square added, no re-publish, no second push)
+        run: |
+          set -euo pipefail
+          ADMIN_TOKEN=$(cat poster-out/admin-token.txt)
+          curl -s --max-time 30 "$PROD_URL/rest/v1/daily_content_publications?kolkata_date=eq.$DATE&select=id,status,hadith_ref,published_at,recipients_total,recipients_sent,poster_url,poster_urls,poster_checksum,poster_checksums,poster_scene_id,poster_qc_status" \
+            -H "apikey: $PROD_ANON_KEY" -H "Authorization: Bearer $ADMIN_TOKEN" \
+            > poster-out/row-after.json
+          python3 - <<'PYEOF'
+          import json
+          before = json.load(open("poster-out/row-before.json"))[0]
+          after = json.load(open("poster-out/row-after.json"))[0]
+          assert after.get("status") == "published", after
+          assert after.get("hadith_ref") == "hadith:bukhari-74-5624", after
+          assert after.get("poster_qc_status") == "passed", after
+          assert after.get("poster_url") == before.get("poster_url"), "portrait poster_url changed!"
+          assert after.get("poster_url", "").endswith("/2026-12-07/portrait.png"), after
+          assert after.get("poster_checksum") == before.get("poster_checksum"), "portrait checksum changed!"
+          assert after.get("poster_scene_id") == "guidance-path", after
+          urls = after.get("poster_urls") or {}
+          assert urls.get("square") == "https://llicfiepatzgllmjhzbw.supabase.co/storage/v1/object/public/daily-content-posters/2026-12-07/square.png", urls
+          assert "portrait" in urls and "portrait-p2" in urls, f"portrait entries lost: {sorted(urls)}"
+          sums = after.get("poster_checksums") or {}
+          assert sums.get("square") == "d860e74fc39915a98f1b1f3a74caa1190e862e2eac304913eff5583a8f73d165", sums
+          assert after.get("published_at") == before.get("published_at"), "published_at changed — the row was re-published!"
+          assert after.get("recipients_total") == 9 and after.get("recipients_sent") == 9, f"recipients changed: {after.get('recipients_total')}/{after.get('recipients_sent')} — a second push may have been sent!"
+          print("VERIFIED: square poster fixed.")
+          print("  poster_urls.square:", urls["square"])
+          print("  poster_urls keys:", sorted(urls))
+          print("  portrait intact (URL + checksum unchanged).")
+          print("  published_at unchanged:", after.get("published_at"))
+          print("  recipients still 9/9 — no second push.")
+          PYEOF
+          echo "---"
+          echo "Public square URL check:"
+          curl -sI "https://llicfiepatzgllmjhzbw.supabase.co/storage/v1/object/public/daily-content-posters/2026-12-07/square.png" | grep -iE "^HTTP|content-length"
