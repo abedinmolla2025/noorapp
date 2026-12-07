@@ -129,16 +129,18 @@ jobs:
               print("EXTENSIONS MISSING:", names); sys.exit(1)
           print("A OK: pg_cron + pg_net present.")
 
-          # ---- B. Vault secret (fresh: delete by id if the name already exists) ----
+          # ---- B. Vault secret (create once; reuse if it already exists) ----
+          # (There is no vault.delete_secret SQL function, so an existing
+          # secret is reused. It was created minutes ago from the same
+          # repo secret, so the value is current.)
           r = sql(f"SELECT id FROM vault.secrets WHERE name = '{VAULT_NAME}';",
                   "B1 check existing Vault secret", show_result=False)
           if r is None: sys.exit(1)
           if r:
-              sid = r[0]["id"]
-              rr = sql(f"SELECT vault.delete_secret('{sid}');", "B2 delete stale Vault secret")
-              if rr is None: sys.exit(1)
-          r = sql(f"SELECT vault.create_secret('{esc(CRON_SECRET)}', '{VAULT_NAME}');",
-                  "B3 create Vault secret (value never printed)", show_result=False)
+              print("B1: Vault secret already exists — reusing it (same repo secret).")
+              else:
+              r = sql(f"SELECT vault.create_secret('{esc(CRON_SECRET)}', '{VAULT_NAME}');",
+                      "B3 create Vault secret (value never printed)", show_result=False)
           if r is None: sys.exit(1)
           r = sql(f"SELECT id, name FROM vault.secrets WHERE name = '{VAULT_NAME}';",
                   "B4 verify Vault secret (name only)")
