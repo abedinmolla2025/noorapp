@@ -1,0 +1,88 @@
+name: Rehearsal Push Engine Diagnostics — read stored push (manual)
+
+# Read-only diagnostic for the Push Engine Phase C defect (2026-12-07):
+# the rehearsal publish was held by the QC gate — the stored push
+# title/body "contains Latin letters" (validation
+# bengali_readability_image_quality). Row 063ac3b0-7a1b-4d6a-815b-4cda46e828c7
+# stays planned for 2026-12-07, hadith hadith:bukhari-81-6530.
+#
+# This workflow only READS state; it changes nothing, plans nothing,
+# publishes nothing, applies no migration. Rehearsal project only
+# (cazdbxxffvdnsdatjsrx). Manual dispatch only.
+#
+# It runs exactly two read-only SELECTs:
+#   1. The 2026-12-07 publication row's stored push (title/body/deep link/
+#      primary_topic/title_source/title_ai_error) — to identify the exact
+#      Latin letters and whether the push is the OLD fixed template or a
+#      NEW-format push.
+#   2. The hadith's own topic_bn / lessons_bn — to check whether the
+#      source text is Bengali-only.
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: 'Type true to run this read-only diagnostic'
+        required: true
+        default: "false"
+
+jobs:
+  push-engine-diag:
+    if: ${{ inputs.confirm == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      PROJECT_REF: cazdbxxffvdnsdatjsrx
+    steps:
+      - name: Validate inputs and secrets
+        run: |
+          if [ -z "${{ secrets.SUPABASE_ACCESS_TOKEN }}" ]; then
+            echo "SUPABASE_ACCESS_TOKEN is not set as a repository secret."
+            exit 1
+          fi
+
+      - name: Read stored push + hadith topic/lessons (read-only)
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+        run: |
+          python3 - <<'PYEOF'
+          import json, os, sys, urllib.request, urllib.error
+
+          TOKEN = os.environ["SUPABASE_ACCESS_TOKEN"]
+          REF = os.environ["PROJECT_REF"]
+          API = f"https://api.supabase.com/v1/projects/{REF}/database/query"
+
+          def sql(q, label):
+              body = json.dumps({"query": q}).encode()
+              req = urllib.request.Request(API, data=body, method="POST",
+                  headers={"Authorization": f"Bearer {TOKEN}",
+                           "Content-Type": "application/json"})
+              try:
+                  with urllib.request.urlopen(req, timeout=60) as resp:
+                      print(f"HTTP: {resp.status}")
+                      data = json.load(resp)
+              except urllib.error.HTTPError as e:
+                  print(f"HTTP: {e.code}")
+                  print("FAILED:", e.read().decode()[:500])
+                  sys.exit(1)
+              print(f"--- {label} ---")
+              print(json.dumps(data, indent=2, ensure_ascii=False))
+              return data
+
+          # 1. The 2026-12-07 publication row's stored push.
+          sql("SELECT id, kolkata_date, status, hadith_ref, "
+              "push->>'title' AS push_title, "
+              "push->>'body' AS push_body, "
+              "push->>'deep_link' AS deep_link, "
+              "push->>'primary_topic' AS primary_topic, "
+              "push->>'title_source' AS title_source, "
+              "push->>'title_ai_error' AS title_ai_error "
+              "FROM daily_content_publications "
+              "WHERE kolkata_date = '2026-12-07';",
+              "D1 stored push for 2026-12-07")
+          # 2. The hadith's own topic/lessons (source text for the title).
+          sql("SELECT id, topic_bn, lessons_bn FROM hadiths "
+              "WHERE id = 'bukhari-81-6530';",
+              "D2 hadith topic_bn / lessons_bn")
+          print("DIAG DONE — read-only, nothing changed.")
+          PYEOF
