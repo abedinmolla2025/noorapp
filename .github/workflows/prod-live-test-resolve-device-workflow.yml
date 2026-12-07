@@ -1,0 +1,81 @@
+name: Production Live Test — resolve owner device_id (manual)
+
+# One-off read-only helper for the Push Engine live test.
+# Returns the FULL device_id for the device whose id starts with f560cf21
+# (the newest enabled token for the owner's user, which received today's
+# 16:24 IST push). The send workflow needs the full device_id; the diag
+# workflow only printed the first 8 chars.
+# Read-only: one SELECT. No token values, no writes, no publish, no push.
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: "Type true to run this read-only lookup"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  resolve-device:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate inputs and secrets
+        run: |
+          set -euo pipefail
+          if [ "${{ inputs.confirm }}" != "true" ]; then
+            echo "confirm must be true for a manual run; aborting."
+            exit 1
+          fi
+          for s in SUPABASE_ACCESS_TOKEN; do
+            if [ -z "${!s}" ]; then echo "$s secret is not set."; exit 1; fi
+          done
+          echo "::add-mask::$SUPABASE_ACCESS_TOKEN"
+          echo "Inputs validated; secrets present (values never shown)."
+          echo "Target: production only (llicfiepatzgllmjhzbw)."
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+
+      - name: Resolve full device_id (read-only)
+        run: |
+          set -euo pipefail
+          python3 - <<'PYEOF'
+          import json, os, sys, urllib.request, urllib.error
+          REF = os.environ["PROJECT_REF"]
+          API = f"https://api.supabase.com/v1/projects/{REF}/database/query"
+          def sql(q, label):
+              body = json.dumps({"query": q}).encode()
+              req = urllib.request.Request(API, data=body, method="POST",
+                  headers={"Authorization": f"Bearer {os.environ['SUPABASE_ACCESS_TOKEN']}",
+                           "Content-Type": "application/json"})
+              try:
+                  with urllib.request.urlopen(req, timeout=60) as resp:
+                      print(f"HTTP: {resp.status}")
+                      data = json.load(resp)
+              except urllib.error.HTTPError as e:
+                  print(f"HTTP: {e.code}")
+                  print("FAILED:", e.read().decode()[:500])
+                  sys.exit(1)
+              print(f"--- {label} ---")
+              print(json.dumps(data, indent=2, ensure_ascii=False))
+              return data
+          # Full device_id for the newest enabled token (prefix f560cf21).
+          # Also confirm it is enabled and received today's push.
+          r = sql("SELECT device_id, platform, enabled, "
+                  "created_at, updated_at "
+                  "FROM device_push_tokens "
+                  "WHERE device_id LIKE 'f560cf21%' "
+                  "AND platform = 'web';",
+                  "R1 full device_id for f560cf21")
+          if not r or len(r) != 1:
+              print("RESOLVE FAIL: expected exactly 1 row, got:", r); sys.exit(1)
+          if r[0].get("enabled") is not True:
+              print("RESOLVE FAIL: device is not enabled:", r); sys.exit(1)
+          print("RESOLVED: full device_id =", r[0]["device_id"])
+          print("Copy the full device_id above into the send workflow's device_id input.")
+          PYEOF
+        env:
+          PROJECT_REF: llicfiepatzgllmjhzbw
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
