@@ -1,0 +1,70 @@
+name: Rehearsal Push Engine Diagnostics — read delivery errors (manual)
+
+# Read-only diagnostic for the Push Engine Phase C re-test (2026-12-07):
+# the rehearsal row 063ac3b0 published (status published, 2026-12-07T12:41:13Z)
+# with the new Bengali push title, but the push send failed: total 12,
+# sent 0, failed 12, disabled 9. This workflow only READS the delivery
+# rows to identify WHY the sends failed (VAPID/config vs stale tokens).
+#
+# Rehearsal project only (cazdbxxffvdnsdatjsrx). Manual dispatch only.
+# It changes nothing.
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: 'Type true to run this read-only diagnostic'
+        required: true
+        default: "false"
+
+jobs:
+  push-delivery-diag:
+    if: ${{ inputs.confirm == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      PROJECT_REF: cazdbxxffvdnsdatjsrx
+    steps:
+      - name: Validate inputs and secrets
+        run: |
+          if [ -z "${{ secrets.SUPABASE_ACCESS_TOKEN }}" ]; then
+            echo "SUPABASE_ACCESS_TOKEN is not set as a repository secret."
+            exit 1
+          fi
+
+      - name: Read delivery rows for the published row (read-only)
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+        run: |
+          python3 - <<'PYEOF'
+          import json, os, sys, urllib.request, urllib.error
+
+          TOKEN = os.environ["SUPABASE_ACCESS_TOKEN"]
+          REF = os.environ["PROJECT_REF"]
+          API = f"https://api.supabase.com/v1/projects/{REF}/database/query"
+
+          def sql(q, label):
+              body = json.dumps({"query": q}).encode()
+              req = urllib.request.Request(API, data=body, method="POST",
+                  headers={"Authorization": f"Bearer {TOKEN}",
+                           "Content-Type": "application/json"})
+              try:
+                  with urllib.request.urlopen(req, timeout=60) as resp:
+                      print(f"HTTP: {resp.status}")
+                      data = json.load(resp)
+              except urllib.error.HTTPError as e:
+                  print(f"HTTP: {e.code}")
+                  print("FAILED:", e.read().decode()[:500])
+                  sys.exit(1)
+              print(f"--- {label} ---")
+              print(json.dumps(data, indent=2, ensure_ascii=False))
+              return data
+
+          # Delivery rows for the published rehearsal row (why did sends fail?).
+          sql("SELECT device_token_id, status, error_message, sent_at, created_at "
+              "FROM daily_content_deliveries "
+              "WHERE publication_id = '063ac3b0-7a1b-4d6a-815b-4cda46e828c7' "
+              "ORDER BY created_at DESC LIMIT 15;",
+              "D3 delivery rows for 063ac3b0")
+          print("DIAG DONE — read-only, nothing changed.")
+          PYEOF
