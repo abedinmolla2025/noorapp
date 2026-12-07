@@ -108,13 +108,19 @@ jobs:
               return v.replace("'", "''")
 
           # The exact call the production job will make (dry_run body for the proof).
+          # NOTE: pg_net's default timeout is 5s, but the function (cold start
+          # + dry_run work) takes longer — runs 1 and 3 both got
+          # "Timeout of 5000 ms reached" (DNS + TCP/SSL fine, the function
+          # just had not answered yet). So allow 30s here; the production
+          # job must use the same 30s timeout.
           HTTP_POST_SQL = (
               "SELECT net.http_post("
               f"url := '{FN_URL}', "
               "headers := jsonb_build_object('Content-Type', 'application/json', "
               "'Authorization', 'Bearer ' || "
               f"(SELECT decrypted_secret FROM vault.decrypted_secrets WHERE name = '{VAULT_NAME}')), "
-              "body := '{\"dry_run\": true}'::jsonb) AS request_id"
+              "body := '{\"dry_run\": true}'::jsonb, "
+              "timeout_milliseconds => 30000) AS request_id"
           )
 
           # ---- A. Extensions ----
