@@ -1,0 +1,98 @@
+name: Production Storage — allow image/jpeg in daily-content-posters (manual)
+
+# The Push Engine thumbnail is a JPEG, but the production storage bucket
+# daily-content-posters rejects it: "storage_upload_failed:mime type
+# image/jpeg is not supported". The bucket only allows image/png (posters).
+# This workflow adds image/jpeg to the bucket's allowed MIME types so the
+# thumbnail upload works — both for today's one-off test and for every
+# automatic daily publish from 2026-12-08 (the poster workflow's thumbnail
+# step would otherwise fail every day and pushes would stay Text Only).
+#
+# NOTE: the Supabase Management API has no storage-bucket endpoint at
+# /v1/projects/{ref}/storage/buckets/{id} (it 404s), so this workflow
+# updates the bucket config directly with SQL on storage.buckets via the
+# Management API query endpoint (the same endpoint the migration
+# workflows use). Minimal change: only the allowed_mime_types column of
+# the ONE bucket row is updated; nothing else changes. No data,
+# publication, poster, or push is touched.
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: "Type true to update the bucket MIME types"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  allow-jpeg:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate inputs and secrets
+        run: |
+          set -euo pipefail
+          if [ "${{ inputs.confirm }}" != "true" ]; then
+            echo "confirm must be true for a manual run; aborting."
+            exit 1
+          fi
+          for s in SUPABASE_ACCESS_TOKEN; do
+            if [ -z "${!s}" ]; then echo "$s secret is not set."; exit 1; fi
+          done
+          echo "::add-mask::$SUPABASE_ACCESS_TOKEN"
+          echo "Inputs validated; secrets present (values never shown)."
+          echo "Target: production only (llicfiepatzgllmjhzbw), bucket daily-content-posters."
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+
+      - name: Read bucket, add image/jpeg, verify (SQL)
+        run: |
+          set -euo pipefail
+          python3 - <<'PYEOF'
+          import json, os, sys, urllib.request, urllib.error
+          REF = os.environ["PROJECT_REF"]
+          TOKEN = os.environ["SUPABASE_ACCESS_TOKEN"]
+          API = f"https://api.supabase.com/v1/projects/{REF}/database/query"
+          def sql(q, label):
+              body = json.dumps({"query": q}).encode()
+              req = urllib.request.Request(API, data=body, method="POST",
+                  headers={"Authorization": f"Bearer {TOKEN}",
+                           "Content-Type": "application/json"})
+              try:
+                  with urllib.request.urlopen(req, timeout=60) as resp:
+                      print(f"{label} HTTP: {resp.status}")
+                      return json.load(resp)
+              except urllib.error.HTTPError as e:
+                  print(f"{label} HTTP: {e.code}")
+                  print("FAILED:", e.read().decode()[:800])
+                  sys.exit(1)
+          # 1. Read current allowed MIME types for the bucket.
+          r = sql("SELECT id, public, file_size_limit, allowed_mime_types "
+                  "FROM storage.buckets WHERE id = 'daily-content-posters';",
+                  "A current bucket")
+          if not r:
+              print("BUCKET NOT FOUND: daily-content-posters"); sys.exit(1)
+          print("Current allowed_mime_types:", r[0].get("allowed_mime_types"))
+          # 2. Append image/jpeg only if it is not already allowed.
+          sql("UPDATE storage.buckets "
+              "SET allowed_mime_types = array_append(allowed_mime_types, 'image/jpeg') "
+              "WHERE id = 'daily-content-posters' "
+              "AND NOT ('image/jpeg' = ANY(allowed_mime_types));",
+              "B append image/jpeg (no-op if already present)")
+          print("B OK: update applied (or already present).")
+          # 3. Re-read and verify.
+          r = sql("SELECT id, allowed_mime_types "
+                  "FROM storage.buckets WHERE id = 'daily-content-posters';",
+                  "C verify bucket")
+          allowed = list(r[0].get("allowed_mime_types") or [])
+          print("After allowed_mime_types:", allowed)
+          assert "image/jpeg" in allowed, "image/jpeg still not allowed!"
+          assert "image/png" in allowed, "image/png was lost!"
+          print("VERIFIED: bucket allows image/jpeg (and still allows image/png).")
+          print("The thumbnail upload can now proceed.")
+          PYEOF
+        env:
+          PROJECT_REF: llicfiepatzgllmjhzbw
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
