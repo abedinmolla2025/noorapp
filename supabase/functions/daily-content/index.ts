@@ -2525,7 +2525,11 @@ async function planDay(svc: Svc, kolkataDate: string) {
     recommendationId: approved?.id ?? null,
     context,
     hadith: hadith
-      ? { id: hadith.id, sourceLine: hadithSourceLine, canonicalLink: hadithLink }
+      // Phase C fix (2026-12-07): the topic_bn is carried so the
+      // "resume a crashed run" path can re-validate a stored push
+      // against the current gate (topic-match needs the hadith's own
+      // topic, not just the classified label).
+      ? { id: hadith.id, sourceLine: hadithSourceLine, canonicalLink: hadithLink, topicBn: hadith.topic_bn ?? null }
       : null,
     hadithEmptyReason: hadith
       ? null
@@ -3119,11 +3123,71 @@ async function recordFailedPlan(
   return "recorded";
 }
 
+/** Re-validate a stored push before adopting it on the "resume a
+ *  crashed run" path (Phase C fix, 2026-12-07). A row planned before
+ *  the Push Engine — or with a push that no longer passes the gate —
+ *  must NOT be adopted blindly: the gate would hold it at publish
+ *  time and the day would be lost (rehearsal row 063ac3b0, 2026-12-07:
+ *  the old fixed template "📿 আজকের হাদিস — Sahih al-Bukhari,
+ *  Hadith 6530" was adopted, and the gate held it for Latin
+ *  letters). Mirrors the gate's V6 push-text checks
+ *  (gateEvalBengaliReadabilityImageQuality) and the V4 clickbait
+ *  blocklist (gateEvalFabricatedClaimsDetection) — the checks that
+ *  can be evaluated from the stored push + the plan's hadith alone.
+ *  The thumbnail-consistency and religious-claim checks need
+ *  poster/history context the plan path does not have; the gate
+ *  re-checks those at publish time and remains the final authority.
+ *  Returns a reason string when the stored push must be regenerated,
+ *  else null. */
+export function validateStoredPushForResume(
+  storedPush: unknown,
+  hadith: { canonicalLink: string; topicBn?: string | null } | null,
+): string | null {
+  if (!storedPush || typeof storedPush !== "object") return "stored push is missing or not an object";
+  const push = storedPush as Record<string, unknown>;
+  const title = typeof push.title === "string" ? push.title : "";
+  const body = typeof push.body === "string" ? push.body : "";
+  if (!title.trim() || !body.trim()) return "stored push title/body empty";
+  const titleWords = pushTitleWordCount(title);
+  if (titleWords < 3 || titleWords > 12) return `stored push title is ${titleWords} words (must be 3-12)`;
+  if (!isBengaliOnlyText(title) || !isBengaliOnlyText(body)) return "stored push title/body contains Latin letters";
+  if (title.includes("  ") || body.includes("  ")) return "stored push title/body contains double spaces";
+  if (!/[।?!]\s*$/.test(body)) return "stored push body does not end in a complete sentence (।/?/!)";
+  if (body.length > 120) return `stored push body is ${body.length} chars (max 120)`;
+  const primaryTopic = typeof push.primary_topic === "string" ? push.primary_topic : "";
+  if (!TOPICS.some((t) => t.id === primaryTopic)) return "stored push primary_topic is missing or not a known topic";
+  // Topic-match: the title must contain a keyword from the hadith's
+  // topic (the hadith's own topic_bn, else the classified topic's
+  // Bengali label — the same fallback the gate uses).
+  const topicText = (hadith?.topicBn ?? "").trim() || topicById(primaryTopic as TopicId).labelBn;
+  const keywords = pushTopicKeywords(topicText, primaryTopic as TopicId);
+  if (!keywords.some((k) => title.includes(k))) return "stored push title does not contain a topic keyword (topic mismatch)";
+  // Deep link: must be the specific Hadith Detail Page for this
+  // hadith (the plan's canonicalLink). A generic book page fails.
+  const canonicalLink = hadith?.canonicalLink ?? "";
+  if (!canonicalLink.startsWith("/hadith/h/")) return "plan hadith has no hadith-specific deep link (no slug)";
+  const deepLink = typeof push.deep_link === "string" ? push.deep_link : "";
+  if (deepLink !== canonicalLink && !deepLink.startsWith(`${canonicalLink}?`)) {
+    return `stored push deep_link ${JSON.stringify(deepLink)} is not the hadith's detail page ${canonicalLink}`;
+  }
+  // Clickbait blocklist (V4): fails even when the phrase is in the source.
+  for (const where of ["title", "body"] as const) {
+    const text = where === "title" ? title : body;
+    for (const re of CLICKBAIT_PATTERNS) {
+      if (re.test(text)) return `stored push ${where}: clickbait pattern hit "${re.source}"`;
+    }
+  }
+  return null;
+}
+
 /** Resolve today's publication row for a valid plan: adopt an existing
  *  planned row (resume a crashed run — same day, same content), repair
  *  a failed/corrupt row in place, or insert a fresh `planned` row.
  *  Moved verbatim from the daily branch so the daily path and
- *  plan_only resolve identically. Never sends, never publishes. */
+ *  plan_only resolve identically. Never sends, never publishes.
+ *  Phase C fix (2026-12-07): the resume path re-validates the stored
+ *  push against the current gate (validateStoredPushForResume) and
+ *  regenerates it when it fails, instead of adopting it blindly. */
 async function ensurePlannedRow(
   svc: Svc,
   kolkataDate: string,
@@ -3151,19 +3215,37 @@ async function ensurePlannedRow(
     // before that migration is applied (see the Phase 9 doc).
     recommendation_id: plan.recommendationId,
   };
-  const repairToPlan = async (id: string, mode: "failed" | "corrupt"): Promise<boolean> => {
+  const repairToPlan = async (id: string, mode: "failed" | "corrupt" | "stale-push"): Promise<boolean> => {
     const { data: updated } = mode === "failed"
       ? await svc.from("daily_content_publications").update(freshPlan as never).eq("id", id).eq("status", "failed").select("id")
-      : await svc.from("daily_content_publications").update(freshPlan as never).eq("id", id).eq("status", "planned").is("push", null).select("id");
+      : mode === "stale-push"
+        // Phase C fix: the stored push fails the current gate — overwrite
+        // it with the freshly generated push. Conditioned on status
+        // "planned" (H3): a concurrent run's published row is never
+        // clobbered, and a zero-row repair means another run won.
+        ? await svc.from("daily_content_publications").update(freshPlan as never).eq("id", id).eq("status", "planned").select("id")
+        : await svc.from("daily_content_publications").update(freshPlan as never).eq("id", id).eq("status", "planned").is("push", null).select("id");
     return ((updated as unknown[] | null)?.length ?? 0) > 0;
   };
   const resolveRow = async (row: { id: string; status: string; push: unknown } | null): Promise<PlannedRowResolution> => {
     if (!row) return { kind: "conflict", error: "Publication repair conflict." };
     if (row.status === "published") return { kind: "deduped" };
     if (row.status === "planned" && row.push) {
-      // Resume a crashed run: adopt the stored push (same day, same
-      // content — re-planning could change the day's content mid-flight).
-      return { kind: "ready", publicationId: row.id, pushForSend: row.push as PushPayload };
+      // Resume a crashed run: adopt the stored push ONLY if it still
+      // passes the current gate's push-text rules (Phase C fix,
+      // 2026-12-07). A row planned before the Push Engine carries the
+      // old fixed template, which the gate holds — adopting it blindly
+      // loses the day. If the stored push fails, repair the row with
+      // the freshly generated push instead.
+      const staleReason = validateStoredPushForResume(row.push, plan.hadith);
+      if (staleReason === null) {
+        return { kind: "ready", publicationId: row.id, pushForSend: row.push as PushPayload };
+      }
+      const repairedStale = await repairToPlan(row.id, "stale-push");
+      if (repairedStale) return { kind: "ready", publicationId: row.id, pushForSend: plan.push as PushPayload };
+      // The repair did not take (a concurrent run won the race) —
+      // fall through to the re-read below instead of adopting a push
+      // the gate will hold.
     }
     const repaired = await repairToPlan(row.id, row.status === "failed" ? "failed" : "corrupt");
     if (repaired) return { kind: "ready", publicationId: row.id, pushForSend: plan.push as PushPayload };
@@ -3172,7 +3254,12 @@ async function ensurePlannedRow(
     const f = fresh as { id: string; status: string; push: unknown } | null;
     if (f?.status === "published") return { kind: "deduped" };
     if (f?.status === "planned" && f.push) {
-      return { kind: "ready", publicationId: f.id, pushForSend: f.push as PushPayload };
+      // Same re-validation as the first resume check: never adopt a
+      // stored push that fails the current push gate.
+      if (validateStoredPushForResume(f.push, plan.hadith) === null) {
+        return { kind: "ready", publicationId: f.id, pushForSend: f.push as PushPayload };
+      }
+      return { kind: "conflict", error: "Stored push fails the current push gate and the repair did not take — refusing to adopt it." };
     }
     return { kind: "conflict", error: "Publication repair conflict." };
   };

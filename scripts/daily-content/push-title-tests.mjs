@@ -140,6 +140,7 @@ const {
   extractRecentPushTitles,
   withPushAttribution,
   buildPushSendPayload,
+  validateStoredPushForResume,
   gateEvalFabricatedClaimsDetection,
   gateEvalBengaliReadabilityImageQuality,
   gateEvalDuplicatePrevention,
@@ -603,6 +604,76 @@ await t("V7: same variant as yesterday fails", async () => {
   const r = gateEvalDuplicatePrevention(input);
   assert.equal(r.pass, false);
   assert.ok(r.detail.includes("same variant"));
+});
+
+// ---- resume-path re-validation (Phase C fix, 2026-12-07) ----
+// A stored push is adopted on the "resume a crashed run" path ONLY
+// if it still passes the current gate's push-text rules; otherwise
+// the row is repaired with the freshly generated push. The hadith
+// here is the edge-test fixture h1 (slug bukhari-1-1, topic_bn
+// "দৈনন্দিন জীবন"); the valid push is the plannedPush fixture.
+
+const resumeHadith = { canonicalLink: "/hadith/h/bukhari-1-1", topicBn: "দৈনন্দিন জীবন" };
+const resumeValidPush = {
+  title: "দৈনন্দিন জীবনে সৎ থাকার শিক্ষা",
+  body: "দৈনন্দিন জীবনে সৎ থাকতে হবে।",
+  deep_link: "/hadith/h/bukhari-1-1",
+  primary_topic: "intentions",
+};
+
+await t("resume: a valid generated push is adopted (null = valid)", async () => {
+  assert.equal(validateStoredPushForResume(resumeValidPush, resumeHadith), null);
+});
+
+await t("resume: the old fixed-template push (6530 defect) is rejected", async () => {
+  // The exact defect from rehearsal row 063ac3b0, 2026-12-07: the old
+  // template title/body (Latin letters), a generic book-page deep
+  // link, and no primary_topic — and the hadith's own topic_bn is
+  // null (the data gap). The Latin letters must be the first failure.
+  const stale = {
+    title: "📿 আজকের হাদিস — Sahih al-Bukhari, Hadith 6530",
+    body: "Assalamu Alaikum! আবূ সা‘ঈদ খুদরী (রাঃ) হতে বর্ণিত।",
+    deep_link: "/hadith/sahih-bukhari/bangla",
+    primary_topic: null,
+  };
+  const reason = validateStoredPushForResume(stale, { canonicalLink: "/hadith/h/bukhari-81-6530", topicBn: null });
+  assert.ok(typeof reason === "string" && reason.includes("Latin letters"), `expected a Latin-letters reason, got ${reason}`);
+});
+
+await t("resume: generic book-page deep link is rejected", async () => {
+  const reason = validateStoredPushForResume(
+    { ...resumeValidPush, deep_link: "/hadith/sahih-bukhari/bangla" },
+    resumeHadith,
+  );
+  assert.ok(typeof reason === "string" && reason.includes("deep_link"), `expected a deep_link reason, got ${reason}`);
+});
+
+await t("resume: missing primary_topic is rejected", async () => {
+  const { primary_topic, ...noTopic } = resumeValidPush;
+  const reason = validateStoredPushForResume(noTopic, resumeHadith);
+  assert.ok(typeof reason === "string" && reason.includes("primary_topic"), `expected a primary_topic reason, got ${reason}`);
+});
+
+await t("resume: title without a topic keyword is rejected", async () => {
+  const reason = validateStoredPushForResume(
+    { ...resumeValidPush, title: "সকালের আলোয় নতুন দিনের শুরু" },
+    resumeHadith,
+  );
+  assert.ok(typeof reason === "string" && reason.includes("topic keyword"), `expected a topic-keyword reason, got ${reason}`);
+});
+
+await t("resume: clickbait in the title is rejected", async () => {
+  const reason = validateStoredPushForResume(
+    { ...resumeValidPush, title: "দৈনন্দিন জীবনে এখনই পড়ুন" },
+    resumeHadith,
+  );
+  assert.ok(typeof reason === "string" && reason.includes("clickbait"), `expected a clickbait reason, got ${reason}`);
+});
+
+await t("resume: null / empty push is rejected", async () => {
+  assert.ok(typeof validateStoredPushForResume(null, resumeHadith) === "string");
+  assert.ok(typeof validateStoredPushForResume({ title: "", body: "" }, resumeHadith) === "string");
+  assert.ok(typeof validateStoredPushForResume({ title: "দৈনন্দিন জীবনে সৎ থাকার শিক্ষা" }, resumeHadith) === "string");
 });
 
 // ---- drift guard: title client config must match _shared/ai-config.ts ----
