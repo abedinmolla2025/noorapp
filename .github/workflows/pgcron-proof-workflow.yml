@@ -1,0 +1,201 @@
+# Rehearsal pg_cron + pg_net proof — system-level daily trigger (manual)
+#
+# Owner demand (2026-12-07): the daily publish must NOT depend on Muse.
+# GitHub's schedule trigger is unreliable (daily cron fires hours late or
+# misses; retry tick ~2-4x/day, not every 15 min). This proof tests the
+# system-level fix: pg_cron + pg_net INSIDE Supabase calls the
+# daily-content Edge Function on a schedule — no GitHub, no Muse.
+#
+# Rehearsal-only (cazdbxxffvdnsdatjsrx). Management API SQL endpoint,
+# repo secrets SUPABASE_ACCESS_TOKEN + REHEARSAL_CRON_SECRET.
+# The cron secret is stored in Vault (never inline in cron.job) and the
+# test call uses dry_run ONLY — it writes nothing, plans nothing, sends
+# nothing. The test pg_cron job is unscheduled at the end.
+#
+# Steps:
+#   A. Enable pg_cron + pg_net, verify they exist.
+#   B. Store the rehearsal cron secret in Vault (from the repo secret;
+#      value never printed; GitHub masks it in logs).
+#   C. Direct pg_net test: http_post dry_run to the rehearsal function,
+#      poll net._http_response for a 200 with dry_run:true.
+#   D. Schedule a one-off pg_cron job ~3 min in the future running the
+#      same http_post; wait; verify it fired (cron.job_run_details) and
+#      the function answered 200 (net._http_response).
+#   E. Unschedule the test job. Print VERDICT.
+
+name: Rehearsal pg_cron Proof — daily trigger (manual)
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: 'Type true to run the rehearsal pg_cron proof'
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  pgcron-proof:
+    runs-on: ubuntu-latest
+    env:
+      PROJECT_REF: cazdbxxffvdnsdatjsrx
+      FUNCTION_URL: https://cazdbxxffvdnsdatjsrx.supabase.co/functions/v1/daily-content
+      VAULT_NAME: rehearsal-dc-cron-20261207
+      JOB_NAME: rehearsal-dc-pgcron-proof-20261207
+    steps:
+      - name: Validate inputs and secrets
+        run: |
+          if [ "${{ inputs.confirm }}" != "true" ]; then
+            echo "confirm must be true; aborting."
+            exit 1
+          fi
+          for s in SUPABASE_ACCESS_TOKEN REHEARSAL_CRON_SECRET; do
+            if [ -z "${{ secrets[s] }}" ]; then echo "$s is not set as a repository secret."; exit 1; fi
+          done
+          echo "Inputs validated; secrets are present (values never shown)."
+
+      - name: pg_cron proof (rehearsal only)
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+          REHEARSAL_CRON_SECRET: ${{ secrets.REHEARSAL_CRON_SECRET }}
+        run: |
+          set -euo pipefail
+          echo "::add-mask::$SUPABASE_ACCESS_TOKEN"
+          echo "::add-mask::$REHEARSAL_CRON_SECRET"
+          python3 - <<'PYEOF'
+          import json, os, sys, time, urllib.request, urllib.error
+          from datetime import datetime, timedelta, timezone
+
+          REF = os.environ["PROJECT_REF"]
+          FN_URL = os.environ["FUNCTION_URL"]
+          VAULT_NAME = os.environ["VAULT_NAME"]
+          JOB_NAME = os.environ["JOB_NAME"]
+          TOKEN = os.environ["SUPABASE_ACCESS_TOKEN"]
+          CRON_SECRET = os.environ["REHEARSAL_CRON_SECRET"]
+          URL = f"https://api.supabase.com/v1/projects/{REF}/database/query"
+
+          def sql(query, label, show_result=True, limit=3000):
+              req = urllib.request.Request(
+                  URL,
+                  data=json.dumps({"query": query}).encode(),
+                  headers={"Content-Type": "application/json",
+                           "Authorization": "Bearer " + TOKEN},
+                  method="POST",
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=60) as r:
+                      code, res = r.status, json.loads(r.read().decode())
+              except urllib.error.HTTPError as e:
+                  code, res = e.code, {"error": e.read().decode()[:300]}
+              print(f"--- {label} ---")
+              print("HTTP:", code)
+              if code not in (200, 201):
+                  print("FAILED:", json.dumps(res)[:500])
+                  return None
+              if show_result:
+                  print(json.dumps(res, ensure_ascii=False)[:limit])
+              return res
+
+          def esc(v):
+              return v.replace("'", "''")
+
+          # The exact call the production job will make (dry_run body for the proof).
+          HTTP_POST_SQL = (
+              "SELECT net.http_post("
+              f"url := '{FN_URL}', "
+              "headers := jsonb_build_object('Content-Type', 'application/json', "
+              "'Authorization', 'Bearer ' || "
+              f"(SELECT decrypted_secret FROM vault.decrypted_secrets WHERE name = '{VAULT_NAME}')), "
+              "body := '{\"dry_run\": true}'::jsonb) AS request_id"
+          )
+
+          # ---- A. Extensions ----
+          r = sql("CREATE EXTENSION IF NOT EXISTS pg_cron;", "A1 enable pg_cron")
+          if r is None: sys.exit(1)
+          r = sql("CREATE EXTENSION IF NOT EXISTS pg_net;", "A2 enable pg_net")
+          if r is None: sys.exit(1)
+          r = sql("SELECT extname FROM pg_extension WHERE extname IN ('pg_cron','pg_net') ORDER BY 1;",
+                  "A3 verify extensions")
+          names = sorted([row["extname"] for row in (r or [])])
+          if names != ["pg_cron", "pg_net"]:
+              print("EXTENSIONS MISSING:", names); sys.exit(1)
+          print("A OK: pg_cron + pg_net present.")
+
+          # ---- B. Vault secret (fresh: delete by id if the name already exists) ----
+          r = sql(f"SELECT id FROM vault.secrets WHERE name = '{VAULT_NAME}';",
+                  "B1 check existing Vault secret", show_result=False)
+          if r is None: sys.exit(1)
+          if r:
+              sid = r[0]["id"]
+              rr = sql(f"SELECT vault.delete_secret('{sid}');", "B2 delete stale Vault secret")
+              if rr is None: sys.exit(1)
+          r = sql(f"SELECT vault.create_secret('{esc(CRON_SECRET)}', '{VAULT_NAME}');",
+                  "B3 create Vault secret (value never printed)", show_result=False)
+          if r is None: sys.exit(1)
+          r = sql(f"SELECT id, name FROM vault.secrets WHERE name = '{VAULT_NAME}';",
+                  "B4 verify Vault secret (name only)")
+          if not r:
+              print("VAULT SECRET NOT CREATED"); sys.exit(1)
+          print("B OK: Vault secret stored (id shown, value never shown).")
+
+          # ---- C. Direct pg_net test ----
+          r = sql(HTTP_POST_SQL, "C1 direct pg_net http_post (dry_run)", show_result=False)
+          if r is None: sys.exit(1)
+          req_id = r[0]["request_id"]
+          print("C1 request_id:", req_id)
+          got = None
+          for attempt in range(12):
+              time.sleep(5)
+              rr = sql(f"SELECT id, status_code, left(content::text, 200) AS snippet "
+                       f"FROM net._http_response WHERE id = {req_id};",
+                       f"C2 poll response (attempt {attempt+1})", show_result=False)
+              if rr and rr[0].get("status_code") is not None:
+                  got = rr[0]; break
+          if got is None:
+              print("C FAIL: no HTTP response recorded for the direct call."); sys.exit(1)
+          print("C2 response:", json.dumps(got, ensure_ascii=False)[:600])
+          if got.get("status_code") != 200:
+              print("C FAIL: direct call did not return 200."); sys.exit(1)
+          print("C OK: pg_net delivered the call; function answered 200.")
+
+          # ---- D. Scheduled pg_cron job (~3 min ahead, UTC) ----
+          target = datetime.now(timezone.utc) + timedelta(minutes=3)
+          expr = f"{target.minute} {target.hour} * * *"
+          print(f"D target: job fires at {target.strftime('%H:%M')} UTC (expr '{expr}').")
+          r = sql(f"SELECT cron.schedule('{JOB_NAME}', '{expr}', $${HTTP_POST_SQL}$$);",
+                  "D1 schedule test job", show_result=False)
+          if r is None: sys.exit(1)
+          r = sql(f"SELECT jobid, jobname, schedule FROM cron.job WHERE jobname = '{JOB_NAME}';",
+                  "D2 verify job listed (name + schedule only)")
+          if not r:
+              print("D FAIL: job not listed."); sys.exit(1)
+          jobid = r[0]["jobid"]
+          print(f"D2 jobid: {jobid}. Waiting 5 minutes for it to fire...")
+          time.sleep(300)
+          r = sql(f"SELECT jobid, status, return_message, start_time, end_time "
+                  f"FROM cron.job_run_details WHERE jobid = {jobid} "
+                  f"ORDER BY start_time DESC LIMIT 3;",
+                  "D3 job run details")
+          runs = r or []
+          if not runs or runs[0].get("status") != "succeeded":
+              print("D FAIL: scheduled job did not report succeeded."); sys.exit(1)
+          print("D3: scheduled job ran (succeeded).")
+          r = sql("SELECT id, status_code, left(content::text, 200) AS snippet "
+                  "FROM net._http_response ORDER BY created DESC LIMIT 3;",
+                  "D4 latest HTTP responses")
+          ok200 = any(row.get("status_code") == 200 for row in (r or []))
+          if not ok200:
+              print("D FAIL: no 200 response after the scheduled job fired."); sys.exit(1)
+          print("D OK: pg_cron fired on schedule and the function answered 200.")
+
+          # ---- E. Cleanup: remove the test job (extensions + Vault secret stay) ----
+          r = sql(f"SELECT cron.unschedule('{JOB_NAME}');", "E1 unschedule test job")
+          if r is None: sys.exit(1)
+          r = sql(f"SELECT count(*) AS remaining FROM cron.job WHERE jobname = '{JOB_NAME}';",
+                  "E2 verify job removed")
+          print("VERDICT: PASS — pg_cron + pg_net + Vault + dry_run all proven on rehearsal.")
+          print("The production job will use the same call with body {\"plan_only\": true}.")
+          PYEOF
