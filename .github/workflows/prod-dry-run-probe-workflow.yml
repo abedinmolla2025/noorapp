@@ -1,0 +1,114 @@
+# Production Dry Run Probe (one-off)
+#
+# READ-ONLY probe: calls the production daily-content function with
+# {"dry_run": true} and prints the plan the planner would pick for
+# TODAY (Asia/Kolkata date). A dry run writes nothing, sends nothing,
+# publishes nothing (the function returns the plan before any gate,
+# publication, or push).
+#
+# Purpose: learn the next hadith the system would pick for today
+# (with the current published row still in place, so Bukhari 6530 is
+# excluded from the pick) — the hadith for the owner-approved
+# same-day replacement of the 01:10 IST publication (Bukhari 6530).
+#
+# PRODUCTION ONLY. Target is hardcoded to llicfiepatzgllmjhzbw.
+# Manual dispatch only (workflow_dispatch, confirm=true).
+#
+# Secrets required (repository secrets, created by the owner):
+#   PROD_CRON_SECRET - the CRON secret for the production
+#     daily-content call (same value as DAILY_CONTENT_CRON_SECRET
+#     in the production project; already exists)
+#   PROD_ANON_KEY - the production project's anon key (read-only
+#     PostgREST read of the publication row).
+#
+# The secret is masked with ::add-mask:: immediately and is NEVER
+# echoed, logged, or written to any file. The dry-run response (the
+# plan) IS logged — it contains no credentials.
+
+name: Production Dry Run Probe (one-off)
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: 'Type true to dry-run the production planner for today (reads only, writes nothing)'
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  dry-run-probe:
+    runs-on: ubuntu-latest
+    env:
+      PROD_URL: https://llicfiepatzgllmjhzbw.supabase.co
+      PROD_ANON_KEY: ${{ secrets.PROD_ANON_KEY }}
+      PROD_CRON_SECRET: ${{ secrets.PROD_CRON_SECRET }}
+    steps:
+      - name: Validate inputs and secrets
+        run: |
+          set -euo pipefail
+          if [ "${{ inputs.confirm }}" != "true" ]; then
+            echo "confirm must be true for a manual run; aborting."
+            exit 1
+          fi
+          for s in PROD_ANON_KEY PROD_CRON_SECRET; do
+            if [ -z "${!s}" ]; then
+              echo "$s is not set as a repository secret."
+              exit 1
+            fi
+          done
+          echo "::add-mask::$PROD_ANON_KEY"
+          echo "::add-mask::$PROD_CRON_SECRET"
+          echo "Inputs validated; secrets are present (values never shown)."
+          echo "Target: production only (llicfiepatzgllmjhzbw)."
+
+      - name: Dry-run the production planner
+        run: |
+          set -euo pipefail
+          TODAY=$(TZ=Asia/Kolkata date +%F)
+          echo "Today (Asia/Kolkata): $TODAY"
+          echo "--- publication row for today BEFORE (anon read) ---"
+          curl -s --max-time 30 "$PROD_URL/rest/v1/daily_content_publications?kolkata_date=eq.$TODAY&select=id,status,hadith_ref,poster_qc_status,published_at" \
+            -H "apikey: $PROD_ANON_KEY" -H "Authorization: Bearer $PROD_ANON_KEY"
+          echo ""
+          echo "--- dry_run ---"
+          RESP=$(curl -s --max-time 90 -w '\n%{http_code}' -X POST "$PROD_URL/functions/v1/daily-content" \
+            -H 'Content-Type: application/json' \
+            -H "Authorization: Bearer $PROD_CRON_SECRET" \
+            -d '{"dry_run": true}')
+          CODE="${RESP##*$'\n'}"
+          BODY_OUT="${RESP%$'\n'*}"
+          echo "HTTP status: $CODE"
+          if [ "$CODE" = "401" ]; then
+            echo "Unauthorised (401): the CRON_SECRET does not match the production project's secret."
+            exit 1
+          fi
+          [ "$CODE" = "200" ] || { echo "Unexpected HTTP status $CODE."; exit 1; }
+          echo "$BODY_OUT" | python3 -c "
+          import json, sys
+          d = json.load(sys.stdin)
+          plan = d.get('plan') or {}
+          hadith = plan.get('hadith') or {}
+          ref = plan.get('hadith_ref')
+          if not ref and hadith.get('id'):
+              ref = 'hadith:' + str(hadith.get('id'))
+          src = plan.get('hadith_source_line') or hadith.get('sourceLine')
+          if not src and hadith.get('book_key') and hadith.get('hadith_number'):
+              src = str(hadith.get('book_key')) + ', Hadith ' + str(hadith.get('hadith_number'))
+          print('DRY RUN OK:', d.get('dry_run'), '| hadith source:', plan.get('hadithSource'))
+          print('NEXT HADITH REF:', ref)
+          print('NEXT HADITH SOURCE LINE:', src)
+          print('HIJRI:', json.dumps((plan.get('context') or {}).get('hijri'), ensure_ascii=False))
+          print('HADITH CYCLE:', plan.get('hadithCycle'), '| CARD CYCLE:', plan.get('cardCycle'))
+          cards = plan.get('cards') or []
+          print('CONTENT CARD REFS:', [c.get('recordRef') for c in cards])
+          bengali = (hadith.get('bengali') or '').strip()
+          print('BENGALI EXCERPT:', bengali[:200])
+          "
+          echo "--- full dry-run response (capped) ---"
+          echo "$BODY_OUT" | head -c 6000
+          echo ""
+          echo "Dry-run probe complete (production only). Nothing was written, sent, or published."
