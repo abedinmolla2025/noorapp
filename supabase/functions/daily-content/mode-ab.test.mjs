@@ -196,7 +196,9 @@ const pushPayload = () => ({
   // hold every publish-path test that uses this fixture. The
   // primary_topic "intentions" matches the chapter-1 classification
   // and the "intention-sunrise" scene used below.
-  title: "দৈনন্দিন জীবনে সৎ থাকার শিক্ষা", body: "দৈনন্দিন জীবনে সৎ থাকতে হবে।",
+  // CTA (2026-12-07): the body ends with the variant-A CTA (the
+  // title is variant A, direct) — V6 requires a pool CTA.
+  title: "দৈনন্দিন জীবনে সৎ থাকার শিক্ষা", body: "দৈনন্দিন জীবনে সৎ থাকতে হবে। সম্পূর্ণ হাদীসটি এখনই পড়তে এখানে ক্লিক করুন।",
   deep_link: "/hadith/h/bukhari-1-1", primary_topic: "intentions",
   icon: "https://www.noorapp.in/notification-icon.png",
   badge: "https://www.noorapp.in/badge-icon.png", image_url: null,

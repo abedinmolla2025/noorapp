@@ -179,7 +179,7 @@ const pushPayload = () => ({
   // hold every publish-path test that uses this fixture. The
   // primary_topic "intentions" matches the chapter-1 classification
   // and the "intention-sunrise" scene used below.
-  title: "দৈনন্দিন জীবনে সৎ থাকার শিক্ষা", body: "দৈনন্দিন জীবনে সৎ থাকতে হবে।",
+  title: "দৈনন্দিন জীবনে সৎ থাকার শিক্ষা", body: "দৈনন্দিন জীবনে সৎ থাকতে হবে। সম্পূর্ণ হাদীসটি এখনই পড়তে এখানে ক্লিক করুন।",
   deep_link: "/hadith/h/bukhari-1-1", primary_topic: "intentions",
   icon: "https://www.noorapp.in/notification-icon.png",
   badge: "https://www.noorapp.in/badge-icon.png", image_url: null,
@@ -436,7 +436,7 @@ const passedPosterRow = (over = {}) => {
       // a real, gate-passing push — the edge gate's V6 runs its
       // push-text half even in fallback mode, so a stub title/body
       // would fail it.
-      push: { title: "দৈনন্দিন জীবনে সৎ থাকার শিক্ষা", body: "দৈনন্দিন জীবনে সৎ থাকতে হবে।", deep_link: "/hadith/h/bukhari-1-1", primary_topic: "intentions" },
+      push: { title: "দৈনন্দিন জীবনে সৎ থাকার শিক্ষা", body: "দৈনন্দিন জীবনে সৎ থাকতে হবে। সম্পূর্ণ হাদীসটি এখনই পড়তে এখানে ক্লিক করুন।", deep_link: "/hadith/h/bukhari-1-1", primary_topic: "intentions" },
       poster: { url: null, urls: null, assetId: null, storagePath: null, checksum: null, checksums: null, sceneId: null, qcStatus: "failed", generatedAt: null },
       liveHadith: { id: "h1", book_key: "bukhari", chapter_id: 1, hadith_number: 1, arabic: "ARABIC-H", bengali: "BENGALI-H", english: null, slug: "bukhari-1-1", topic_bn: "দৈনন্দিন জীবন", lessons_bn: ["দৈনন্দিন জীবনে সৎ থাকতে হবে।"] },
       liveDuas: {},
