@@ -138,10 +138,10 @@ jobs:
           if r is None: sys.exit(1)
           if r:
               print("B1: Vault secret already exists — reusing it (same repo secret).")
-              else:
+      else:
               r = sql(f"SELECT vault.create_secret('{esc(CRON_SECRET)}', '{VAULT_NAME}');",
                       "B3 create Vault secret (value never printed)", show_result=False)
-          if r is None: sys.exit(1)
+              if r is None: sys.exit(1)
           r = sql(f"SELECT id, name FROM vault.secrets WHERE name = '{VAULT_NAME}';",
                   "B4 verify Vault secret (name only)")
           if not r:
