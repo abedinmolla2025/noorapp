@@ -284,7 +284,7 @@ jobs:
             exit 1
           fi
           echo "::add-mask::$ADMIN_TOKEN"
-          ROW=$(curl -s --max-time 30 "$PROD_URL/rest/v1/daily_content_publications?kolkata_date=eq.$DATE&select=id,status,poster_url,poster_qc_status,poster_error,hadith_ref,hadith_source_line,cards,push" \
+          ROW=$(curl -s --max-time 30 "$PROD_URL/rest/v1/daily_content_publications?kolkata_date=eq.$DATE&select=id,status,poster_url,poster_qc_status,poster_error,hadith_ref,hadith_source_line,cards" \
             -H "apikey: $PROD_ANON_KEY" -H "Authorization: Bearer $ADMIN_TOKEN")
           mkdir -p poster-out
           echo "$ROW" | python3 -c "
@@ -325,11 +325,6 @@ jobs:
                   'hadith_ref': r.get('hadith_ref'),
                   'hadith_source_line': r.get('hadith_source_line'),
                   'cards': r.get('cards') or [],
-                  # Push Notification Engine (Phase B, D4): the stored
-                  # push carries primary_topic — the render page reads
-                  # it from plan.json and constrains the visual
-                  # selection to that topic.
-                  'push': r.get('push'),
               }
               with open('poster-out/plan.json', 'w') as f:
                   json.dump(plan, f)
@@ -527,48 +522,6 @@ jobs:
           echo "All formats rendered + uploaded."
           echo "poster_failed=false" >> "$GITHUB_OUTPUT"
 
-      - name: Make + upload thumbnail (best effort — Text Only without it)
-        id: thumbnail
-        if: steps.precheck.outputs.precheck_skip != 'true' && inputs.compare != true
-        env:
-          DATE: ${{ steps.precheck.outputs.kolkata_date }}
-        run: |
-          set -euo pipefail
-          # Push Notification Engine (Phase B, D1): the push thumbnail
-          # is cut from the same scene the poster used (backgroundId
-          # from the probe render). Best effort: if the thumbnail
-          # cannot be made or uploaded, the notification goes Text
-          # Only — the poster finalization below still runs and the
-          # publish is NOT blocked.
-          SCENE=$(python3 -c "import json; print(json.load(open('poster-out/render-portrait-p1.json')).get('backgroundId') or '')")
-          if [ -z "$SCENE" ]; then
-            echo "No backgroundId in the probe render — skipping the thumbnail (Text Only)."
-            echo "thumbnail_ready=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          echo "Thumbnail scene: $SCENE"
-          if ! node scripts/daily-content/poster/make-thumbnail.mjs --scene "$SCENE" --out poster-out/thumbnail.jpg > poster-out/thumbnail.json; then
-            echo "Thumbnail make FAILED — proceeding Text Only:"
-            cat poster-out/thumbnail.json || true
-            echo "thumbnail_ready=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          cat poster-out/thumbnail.json
-          if ! node scripts/daily-content/poster/upload-poster.mjs \
-              --file poster-out/thumbnail.jpg \
-              --object-path "$DATE/thumbnail.jpg" \
-              --supabase-url "$PROD_URL" \
-              --anon-key "$PROD_ANON_KEY" \
-              --admin-email "$PROD_ADMIN_EMAIL" \
-              --admin-password "$PROD_ADMIN_PASSWORD" > "poster-out/upload-thumbnail.json"; then
-            echo "Thumbnail upload FAILED — proceeding Text Only:"
-            cat "poster-out/upload-thumbnail.json" || true
-            echo "thumbnail_ready=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          cat "poster-out/upload-thumbnail.json"
-          echo "thumbnail_ready=true" >> "$GITHUB_OUTPUT"
-
       - name: Finalize asset via set_poster
         if: steps.precheck.outputs.precheck_skip != 'true' && inputs.compare != true
         env:
@@ -618,21 +571,6 @@ jobs:
           expected = {(fmt, p) for fmt in formats for p in range(1, page_count + 1)}
           assert seen == expected, f"render set incomplete: missing {sorted(expected - seen)}, extra {sorted(seen - expected)}"
           assert "portrait" in urls, "portrait (primary) is required"
-          # Push Notification Engine (Phase B, D1): the thumbnail,
-          # when the best-effort thumbnail step produced one. It is
-          # stored under the "thumbnail" key so set_poster sets
-          # push.image_url to it; when absent the notification goes
-          # Text Only (the publish is never blocked on the thumbnail).
-          thumb_path = "poster-out/upload-thumbnail.json"
-          if os.path.exists(thumb_path):
-              with open(thumb_path) as f:
-                  tu = json.load(f)
-              if tu.get("ok"):
-                  urls["thumbnail"] = tu["publicUrl"]
-                  checksums["thumbnail"] = tu["checksum"]
-                  print("Thumbnail included:", tu["publicUrl"])
-              else:
-                  print("Thumbnail upload was not ok — Text Only (no thumbnail in set_poster).")
           body = {
               "action": "set_poster",
               "kolkata_date": date,
