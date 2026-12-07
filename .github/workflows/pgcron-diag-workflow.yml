@@ -1,0 +1,77 @@
+name: Rehearsal pg_cron Diagnostics — pg_net response check (manual)
+
+# Read-only diagnostic for the pg_cron proof failure (run 1 + run 3 both
+# failed at step C: pg_net queued the call — request_id 1 and 2 — but no
+# row appeared in net._http_response within 60s). This workflow only
+# READS state; it changes nothing, plans nothing, publishes nothing.
+# Rehearsal project only (cazdbxxffvdnsdatjsrx). Manual dispatch only.
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: 'Type true to run this read-only diagnostic'
+        required: true
+        default: "false"
+
+jobs:
+  pgcron-diag:
+    if: ${{ inputs.confirm == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      PROJECT_REF: cazdbxxffvdnsdatjsrx
+    steps:
+      - name: Validate inputs and secrets
+        run: |
+          if [ -z "${{ secrets.SUPABASE_ACCESS_TOKEN }}" ]; then
+            echo "SUPABASE_ACCESS_TOKEN is not set as a repository secret."
+            exit 1
+          fi
+
+      - name: Check pg_net responses and worker state
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+        run: |
+          python3 - <<'PYEOF'
+          import json, os, sys, urllib.request
+
+          TOKEN = os.environ["SUPABASE_ACCESS_TOKEN"]
+          REF = os.environ["PROJECT_REF"]
+          API = f"https://api.supabase.com/v1/projects/{REF}/database/query"
+
+          def sql(q, label):
+              body = json.dumps({"query": q}).encode()
+              req = urllib.request.Request(API, data=body, method="POST",
+                  headers={"Authorization": f"Bearer {TOKEN}",
+                           "Content-Type": "application/json"})
+              try:
+                  with urllib.request.urlopen(req, timeout=60) as resp:
+                      print(f"HTTP: {resp.status}")
+                      data = json.load(resp)
+              except urllib.error.HTTPError as e:
+                  print(f"HTTP: {e.code}")
+                  print("FAILED:", e.read().decode()[:500])
+                  sys.exit(1)
+              print(f"--- {label} ---")
+              print(json.dumps(data, indent=2)[:3000])
+              return data
+
+          # 1. Our two pg_net requests — did a response EVER arrive?
+          sql("SELECT id, status_code, error_msg, left(content::text, 150) AS snippet, created "
+              "FROM net._http_response WHERE id IN (1, 2) ORDER BY id;",
+              "D1 responses for request_id 1 and 2")
+          # 2. Latest pg_net responses (any) — is the worker delivering anything?
+          sql("SELECT id, status_code, error_msg, created "
+              "FROM net._http_response ORDER BY created DESC LIMIT 10;",
+              "D2 latest pg_net responses")
+          # 3. Is a pg_net background worker running?
+          sql("SELECT pid, backend_type, application_name, state, left(query, 80) AS q "
+              "FROM pg_stat_activity WHERE backend_type ILIKE '%worker%' "
+              "OR query ILIKE '%pg_net%' OR application_name ILIKE '%pg_net%';",
+              "D3 pg_net worker in pg_stat_activity")
+          # 4. Confirm no test pg_cron job is lingering (runs failed before D).
+          sql("SELECT jobid, jobname, schedule, active FROM cron.job;",
+              "D4 pg_cron jobs (should be none from the proof)")
+          print("DIAG DONE — read-only, nothing changed.")
+          PYEOF
