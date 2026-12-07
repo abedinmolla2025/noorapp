@@ -52,9 +52,14 @@ jobs:
             echo "confirm must be true; aborting."
             exit 1
           fi
-          for s in SUPABASE_ACCESS_TOKEN REHEARSAL_CRON_SECRET; do
-            if [ -z "${{ secrets[s] }}" ]; then echo "$s is not set as a repository secret."; exit 1; fi
-          done
+          if [ -z "${{ secrets.SUPABASE_ACCESS_TOKEN }}" ]; then
+            echo "SUPABASE_ACCESS_TOKEN is not set as a repository secret."
+            exit 1
+          fi
+          if [ -z "${{ secrets.REHEARSAL_CRON_SECRET }}" ]; then
+            echo "REHEARSAL_CRON_SECRET is not set as a repository secret."
+            exit 1
+          fi
           echo "Inputs validated; secrets are present (values never shown)."
 
       - name: pg_cron proof (rehearsal only)
