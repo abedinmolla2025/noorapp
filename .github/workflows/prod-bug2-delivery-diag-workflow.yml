@@ -1,0 +1,111 @@
+name: Production Bug 2 — 2026-12-08 delivery diagnostic (manual)
+
+# Read-only diagnostic for BUG 2 (2026-12-08 evening): the owner says his
+# phone got NO push this morning, although publish run 47974903308
+# (2026-12-08 08:26 IST) reported delivery 9 total / 9 sent / 0 failed.
+#
+# This workflow only READS state; it changes nothing, plans nothing,
+# publishes nothing, sends nothing, applies no migration. Production
+# project only (llicfiepatzgllmjhzbw). Manual dispatch only.
+#
+# It runs five read-only SELECTs (no token values, no secret values;
+# device_id / user_id truncated to 8 chars in the output):
+#   1. The 2026-12-08 publication row — status, hadith_ref,
+#      published_at, recipients.
+#   2. Delivery rows for publication ec849b9f-2e14-4bfd-b100-a44b9236b27a
+#      (the 08:27 IST publish) — device_id + status + attempts + error.
+#      Answers: was the owner's device f560cf21 among the 9 targets?
+#      What was its status/error?
+#   3. device_push_tokens rows for device f560cf21* — platform,
+#      enabled, created_at, updated_at. Answers: is the owner's
+#      device token still enabled?
+#   4. Enabled web tokens — count + device_id8 list. Answers: are
+#      there 9 enabled web tokens, and is f560cf21 one of them?
+#   5. Newest device_push_tokens rows (limit 15) — device_id8,
+#      platform, enabled, created_at. Answers: did a NEW token appear
+#      recently (V2240 new-phone hypothesis — owner may have a new
+#      phone whose subscription is not the old token)?
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: 'Type true to run this read-only diagnostic'
+        required: true
+        default: "false"
+
+jobs:
+  prod-bug2-delivery-diag:
+    if: ${{ inputs.confirm == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      PROJECT_REF: llicfiepatzgllmjhzbw
+    steps:
+      - name: Validate inputs and secrets
+        run: |
+          if [ -z "${{ secrets.SUPABASE_ACCESS_TOKEN }}" ]; then
+            echo "SUPABASE_ACCESS_TOKEN is not set as a repository secret."
+            exit 1
+          fi
+
+      - name: Read publication + deliveries + tokens (read-only)
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+        run: |
+          python3 - <<'PYEOF'
+          import json, os, sys, urllib.request, urllib.error
+
+          TOKEN = os.environ["SUPABASE_ACCESS_TOKEN"]
+          REF = os.environ["PROJECT_REF"]
+          API = f"https://api.supabase.com/v1/projects/{REF}/database/query"
+
+          def sql(q, label):
+              body = json.dumps({"query": q}).encode()
+              req = urllib.request.Request(API, data=body, method="POST",
+                  headers={"Authorization": f"Bearer {TOKEN}",
+                           "Content-Type": "application/json"})
+              try:
+                  with urllib.request.urlopen(req, timeout=60) as resp:
+                      print(f"HTTP: {resp.status}")
+                      data = json.load(resp)
+              except urllib.error.HTTPError as e:
+                  print(f"HTTP: {e.code}")
+                  print("FAILED:", e.read().decode()[:500])
+                  sys.exit(1)
+              print(f"--- {label} ---")
+              print(json.dumps(data, indent=2, ensure_ascii=False))
+              return data
+
+          # 1. The 2026-12-08 publication row.
+          sql("SELECT id, kolkata_date, status, hadith_ref, "
+              "published_at, recipients_total, recipients_sent, recipients_failed "
+              "FROM daily_content_publications "
+              "WHERE kolkata_date = '2026-12-08';",
+              "D1 publication 2026-12-08")
+          # 2. Delivery rows for the 08:27 IST publish.
+          sql("SELECT left(device_id, 8) AS device_id8, status, attempts, "
+              "left(coalesce(error, ''), 120) AS error120 "
+              "FROM daily_content_deliveries "
+              "WHERE publication_id = 'ec849b9f-2e14-4bfd-b100-a44b9236b27a' "
+              "ORDER BY created_at;",
+              "D2 delivery rows for publication ec849b9f (2026-12-08 08:27 IST)")
+          # 3. Owner device f560cf21* — still enabled?
+          sql("SELECT left(device_id, 8) AS device_id8, platform, enabled, "
+              "created_at, updated_at "
+              "FROM device_push_tokens "
+              "WHERE device_id LIKE 'f560cf21%';",
+              "D3 owner device f560cf21*")
+          # 4. Enabled web tokens (count + ids).
+          sql("SELECT left(device_id, 8) AS device_id8, platform, enabled, updated_at "
+              "FROM device_push_tokens "
+              "WHERE platform = 'web' AND enabled = true "
+              "ORDER BY updated_at DESC;",
+              "D4 enabled web tokens")
+          # 5. Newest tokens (V2240 new-phone hypothesis).
+          sql("SELECT left(device_id, 8) AS device_id8, platform, enabled, created_at "
+              "FROM device_push_tokens "
+              "ORDER BY created_at DESC LIMIT 15;",
+              "D5 newest device_push_tokens (limit 15)")
+          print("DIAG DONE — read-only, nothing changed.")
+          PYEOF
