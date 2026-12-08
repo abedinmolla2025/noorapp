@@ -1,0 +1,129 @@
+name: Production Migration — superseded_hadith_refs column (manual)
+
+# Applies the duplicate-hadith-fix migration 202612080001 to
+# PRODUCTION (noor-backend, llicfiepatzgllmjhzbw):
+#   * Column public.daily_content_publications.superseded_hadith_refs
+#     (jsonb, not null, default '[]'::jsonb) + a comment.
+#
+# BUG (2026-12-08): Sahih al-Bukhari 6530 was published 2026-12-07 01:10 IST,
+# then replaced the same afternoon by Bukhari 5624. The repair overwrote the
+# row's hadith_ref and cleared published_at, so NO record remained that 6530
+# was ever published — and 6530 was selected AGAIN for 2026-12-08. The edge
+# function repair path now records a previously-published ref here before
+# overwriting it; planDay, recommend-daily-content and gate V7 exclude it
+# for 14 days.
+#
+# ADDITIVE ONLY: ALTER TABLE ... ADD COLUMN IF NOT EXISTS. No existing
+# table, row, or column is modified; existing rows get '[]'. No publication
+# is planned, rendered, published, or pushed. No push is sent.
+#
+# Owner instructed the fix on 2026-12-08 ("সিস্টেম ফিক্স করুন").
+# Manual dispatch only, with confirm=true. Idempotent: safe to re-run.
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: 'Type true to apply migration 202612080001 to production'
+        required: true
+        default: "false"
+
+jobs:
+  prod-superseded-refs-migration:
+    if: ${{ inputs.confirm == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      PROJECT_REF: llicfiepatzgllmjhzbw
+    steps:
+      - name: Validate inputs and secrets
+        run: |
+          if [ -z "${{ secrets.SUPABASE_ACCESS_TOKEN }}" ]; then
+            echo "SUPABASE_ACCESS_TOKEN is not set as a repository secret."
+            exit 1
+          fi
+
+      - name: Apply migration 202612080001 to production
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+        run: |
+          python3 - <<'PYEOF'
+          import json, os, sys, urllib.request, urllib.error
+
+          TOKEN = os.environ["SUPABASE_ACCESS_TOKEN"]
+          REF = os.environ["PROJECT_REF"]
+          API = f"https://api.supabase.com/v1/projects/{REF}/database/query"
+
+          def sql(q, label, show_result=True, limit=3000):
+              body = json.dumps({"query": q}).encode()
+              req = urllib.request.Request(API, data=body, method="POST",
+                  headers={"Authorization": f"Bearer {TOKEN}",
+                           "Content-Type": "application/json"})
+              try:
+                  with urllib.request.urlopen(req, timeout=60) as r:
+                      print(f"HTTP: {r.status}")
+                      res = json.load(r)
+              except urllib.error.HTTPError as e:
+                  print(f"HTTP: {e.code}")
+                  print("FAILED:", e.read().decode()[:500])
+                  return None
+              print(f"--- {label} ---")
+              if show_result:
+                  print(json.dumps(res, ensure_ascii=False)[:limit])
+              return res
+
+          # ---- A. Pre-state (read-only): does the column already exist? ----
+          r = sql("SELECT column_name, data_type, column_default, is_nullable "
+                  "FROM information_schema.columns "
+                  "WHERE table_schema = 'public' "
+                  "AND table_name = 'daily_content_publications' "
+                  "AND column_name = 'superseded_hadith_refs';",
+                  "A1 pre-state column")
+          if r is None: sys.exit(1)
+          print("A OK: pre-state recorded (empty = not yet applied).")
+
+          # ---- B. Apply the migration (exact statements from
+          # supabase/migrations/202612080001_daily_content_superseded_hadith_refs.sql
+          # on main @ 8e0d0fa). Additive only; idempotent.
+          STATEMENTS = [
+              ("B1 add superseded_hadith_refs column",
+               "alter table public.daily_content_publications "
+               "add column if not exists superseded_hadith_refs "
+               "jsonb not null default '[]'::jsonb;"),
+              ("B2 column comment",
+               "comment on column public.daily_content_publications.superseded_hadith_refs is "
+               "'Hadith refs this date-row once published and pushed, later replaced by a "
+               "same-day replacement (repair-in-place). Populated by the daily-content edge "
+               "function repair path only; never written by owner SQL. Excluded from selection "
+               "for 14 days.';"),
+          ]
+          for label, stmt in STATEMENTS:
+              r = sql(stmt, label, show_result=False)
+              if r is None:
+                  print(f"{label} FAILED."); sys.exit(1)
+          print("B OK: both migration statements applied.")
+
+          # ---- C. Verify (read-only) ----
+          r = sql("SELECT column_name, data_type, column_default, is_nullable "
+                  "FROM information_schema.columns "
+                  "WHERE table_schema = 'public' "
+                  "AND table_name = 'daily_content_publications' "
+                  "AND column_name = 'superseded_hadith_refs';",
+                  "C1 column exists")
+          if r is None: sys.exit(1)
+          if not r or r[0].get("data_type") != "jsonb":
+              print("C1 FAIL: column missing or wrong type:", r); sys.exit(1)
+          if r[0].get("column_default") != "'[]'::jsonb":
+              print("C1 FAIL: unexpected default:", r); sys.exit(1)
+          r = sql("SELECT count(*) AS n, "
+                  "count(*) FILTER (WHERE superseded_hadith_refs = '[]'::jsonb) AS empty_n "
+                  "FROM public.daily_content_publications;",
+                  "C2 existing rows default to []")
+          if r is None: sys.exit(1)
+          if r[0].get("n") != r[0].get("empty_n"):
+              print("C2 FAIL: some rows do not default to []:", r); sys.exit(1)
+          print(f"C OK: column jsonb, default '[]'::jsonb; all {r[0].get('n')} existing rows have [].")
+
+          print("VERDICT: PASS — migration 202612080001 applied to production.")
+          print("No existing data was modified. No publication, poster, or push was touched.")
+          PYEOF
