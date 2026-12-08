@@ -3760,4 +3760,199 @@ await t("edge push engine: set_poster with a thumbnail sets push.image_url to it
   assert.equal(pub.push.image_url, thumbUrl, "the push image is the thumbnail, not the portrait");
 });
 
+// ---- Bug 1 (2026-12-08): a hadith replaced by a same-day replacement
+// must never be re-picked the next day ----
+// Root cause: the 2026-12-07 replacement flipped the 6530 row to
+// 'failed', deleted its delivery rows, then repaired it in place to
+// 5624 — overwriting hadith_ref and clearing published_at. Every
+// "already published" exclusion is computed from publications WHERE
+// status='published', so 6530 looked never-published and the seeded
+// shuffle (deterministic: [6530, 5624, 1-1] for this pool) picked it
+// again for 2026-12-08. Fix: the repair records the replaced ref in
+// superseded_hadith_refs, and planDay excludes those refs for 14 days.
+
+const kolkataDaysAgo = (n) => {
+  const d = new Date(Date.now() - n * 24 * 3600_000);
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Kolkata",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(d);
+  const get = (t) => parts.find((p) => p.type === t)?.value ?? "";
+  return `${get("year")}-${get("month")}-${get("day")}`;
+};
+const bug1Hadiths = () => [
+  hadithRow({ id: "bukhari-1-1", hadith_number: 1, slug: "bukhari-1-1" }),
+  hadithRow({ id: "bukhari-74-5624", hadith_number: 5624, slug: "bukhari-5624" }),
+  hadithRow({ id: "bukhari-81-6530", hadith_number: 6530, slug: "bukhari-6530" }),
+];
+const bug1YesterdayPublished = (over = {}) => ({
+  id: "pub-7dec",
+  kolkata_date: YESTERDAY,
+  status: "published",
+  hadith_ref: "hadith:bukhari-74-5624",
+  hadith_cycle: 1,
+  card_cycle: 1,
+  cards: [],
+  push: plannedPush(),
+  superseded_hadith_refs: ["hadith:bukhari-81-6530"],
+  published_at: `${YESTERDAY}T10:54:28Z`,
+  ...over,
+});
+
+await t("edge Bug 1: planDay never re-picks a hadith replaced yesterday (6530)", async () => {
+  // The 2026-12-07 row published 5624 but once published 6530 (replaced
+  // that afternoon). The seeded shuffle for this pool is [6530, 5624, 1-1],
+  // so without the superseded exclusion the plan would pick 6530 again.
+  const svc = makeSvc({
+    settings: [{ enabled: true }],
+    hadiths: bug1Hadiths(),
+    duas: ["s1", "s2", "s3", "s4", "s5"].map((s) => duaRow(s)),
+    tokens: [token("t1", "d1")],
+    publications: [bug1YesterdayPublished()],
+  });
+  stubs.holder.svc = svc;
+  setWebpush(ok201);
+  const res = await callEdge({ plan_only: true });
+  assert.equal(res.json.ok, true);
+  assert.equal(res.json.planned, true);
+  const pub = svc.tables.daily_content_publications.find((r) => r.kolkata_date === TODAY);
+  assert.ok(pub, "today's planned row exists");
+  assert.notEqual(pub.hadith_ref, "hadith:bukhari-81-6530", "6530 (replaced yesterday) must not be re-picked");
+  assert.equal(pub.hadith_ref, "hadith:bukhari-1-1", "the next seeded hadith is picked instead");
+});
+
+await t("edge Bug 1: an approved run naming a superseded hadith is skipped", async () => {
+  const svc = makeSvc({
+    settings: [{ enabled: true }],
+    hadiths: bug1Hadiths(),
+    duas: ["s1", "s2", "s3", "s4", "s5"].map((s) => duaRow(s)),
+    tokens: [token("t1", "d1")],
+    publications: [bug1YesterdayPublished()],
+    recommendations: [approvedRun({
+      recommendations: [
+        { kind: "hadith", ref: "hadith:bukhari-81-6530", relevance: 0.95, reasonBn: "প্রাসঙ্গিক", sourceLine: "Sahih al-Bukhari, Hadith 6530" },
+        { kind: "content", ref: "content:s1", relevance: 0.9, reasonBn: "প্রাসঙ্গিক", sourceLine: "REF-s1" },
+      ],
+    })],
+  });
+  stubs.holder.svc = svc;
+  setWebpush(ok201);
+  const res = await callEdge({ plan_only: true });
+  assert.equal(res.json.ok, true);
+  const pub = svc.tables.daily_content_publications.find((r) => r.kolkata_date === TODAY);
+  assert.ok(pub, "today's planned row exists");
+  assert.notEqual(pub.hadith_ref, "hadith:bukhari-81-6530", "an approved run cannot force a superseded hadith");
+  assert.equal(pub.hadith_ref, "hadith:bukhari-1-1");
+});
+
+await t("edge Bug 1: repair of a previously-published failed row preserves the superseded ref", async () => {
+  // The 2026-12-07 replacement, replayed: today's row failed after
+  // publishing 6530 (published_at still set — owner SQL only flipped
+  // status), and the approved run names 5624. The repair must record
+  // 6530 in superseded_hadith_refs while rewriting the row to 5624.
+  const svc = makeSvc({
+    settings: [{ enabled: true }],
+    hadiths: bug1Hadiths(),
+    duas: ["s1", "s2", "s3", "s4", "s5"].map((s) => duaRow(s)),
+    tokens: [token("t1", "d1")],
+    publications: [{
+      id: "pub-today",
+      kolkata_date: TODAY,
+      status: "failed",
+      hadith_ref: "hadith:bukhari-81-6530",
+      hadith_cycle: 1,
+      card_cycle: 1,
+      cards: [],
+      push: null,
+      superseded_hadith_refs: [],
+      published_at: `${YESTERDAY}T19:40:00Z`,
+      error: "replaced by owner",
+    }],
+    recommendations: [approvedRun({
+      recommendations: [
+        { kind: "hadith", ref: "hadith:bukhari-74-5624", relevance: 0.95, reasonBn: "প্রাসঙ্গিক", sourceLine: "Sahih al-Bukhari, Hadith 5624" },
+        { kind: "content", ref: "content:s1", relevance: 0.9, reasonBn: "প্রাসঙ্গিক", sourceLine: "REF-s1" },
+      ],
+    })],
+  });
+  stubs.holder.svc = svc;
+  setWebpush(ok201);
+  const res = await callEdge({ plan_only: true });
+  assert.equal(res.json.ok, true);
+  assert.equal(res.json.planned, true);
+  const pub = svc.tables.daily_content_publications.find((r) => r.kolkata_date === TODAY);
+  assert.equal(pub.status, "planned");
+  assert.equal(pub.hadith_ref, "hadith:bukhari-74-5624", "the row is repaired to the approved hadith");
+  assert.ok(Array.isArray(pub.superseded_hadith_refs), "superseded list exists on the repaired row");
+  assert.ok(pub.superseded_hadith_refs.includes("hadith:bukhari-81-6530"), "the previously-published 6530 is preserved");
+});
+
+await t("edge Bug 1: a superseded ref older than 14 days is eligible again", async () => {
+  // The 14-day window is a window, not forever: a replacement 15 days
+  // ago must not block the hadith today.
+  const svc = makeSvc({
+    settings: [{ enabled: true }],
+    hadiths: bug1Hadiths(),
+    duas: ["s1", "s2", "s3", "s4", "s5"].map((s) => duaRow(s)),
+    tokens: [token("t1", "d1")],
+    publications: [{
+      id: "pub-old",
+      kolkata_date: kolkataDaysAgo(15),
+      status: "published",
+      hadith_ref: "hadith:bukhari-74-5624",
+      hadith_cycle: 1,
+      card_cycle: 1,
+      cards: [],
+      push: plannedPush(),
+      superseded_hadith_refs: ["hadith:bukhari-81-6530"],
+      published_at: `${kolkataDaysAgo(15)}T10:54:28Z`,
+    }],
+  });
+  stubs.holder.svc = svc;
+  setWebpush(ok201);
+  const res = await callEdge({ plan_only: true });
+  assert.equal(res.json.ok, true);
+  const pub = svc.tables.daily_content_publications.find((r) => r.kolkata_date === TODAY);
+  assert.equal(pub.hadith_ref, "hadith:bukhari-81-6530", "6530 is eligible again after the 14-day window");
+});
+
+await t("edge Bug 1: repair of a never-published failed row preserves nothing", async () => {
+  // A failed row that was never published (published_at null) has no
+  // superseded hadith to preserve — the repair must not invent one.
+  const svc = makeSvc({
+    settings: [{ enabled: true }],
+    hadiths: bug1Hadiths(),
+    duas: ["s1", "s2", "s3", "s4", "s5"].map((s) => duaRow(s)),
+    tokens: [token("t1", "d1")],
+    publications: [{
+      id: "pub-today",
+      kolkata_date: TODAY,
+      status: "failed",
+      hadith_ref: "hadith:bukhari-81-6530",
+      hadith_cycle: 1,
+      card_cycle: 1,
+      cards: [],
+      push: null,
+      superseded_hadith_refs: [],
+      published_at: null,
+      error: "gate held before publish",
+    }],
+    recommendations: [approvedRun({
+      recommendations: [
+        { kind: "hadith", ref: "hadith:bukhari-74-5624", relevance: 0.95, reasonBn: "প্রাসঙ্গিক", sourceLine: "Sahih al-Bukhari, Hadith 5624" },
+        { kind: "content", ref: "content:s1", relevance: 0.9, reasonBn: "প্রাসঙ্গিক", sourceLine: "REF-s1" },
+      ],
+    })],
+  });
+  stubs.holder.svc = svc;
+  setWebpush(ok201);
+  const res = await callEdge({ plan_only: true });
+  assert.equal(res.json.ok, true);
+  const pub = svc.tables.daily_content_publications.find((r) => r.kolkata_date === TODAY);
+  assert.equal(pub.hadith_ref, "hadith:bukhari-74-5624");
+  assert.deepEqual(pub.superseded_hadith_refs ?? [], [], "nothing is preserved when the row was never published");
+});
+
 console.log(`edge tests: ${n} passed`);

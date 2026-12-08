@@ -158,6 +158,10 @@ export type GateHistoryRow = {
   poster_scene_id: string | null;
   hadith_cycle: number | null;
   card_cycle: number | null;
+  // Superseded hadiths (2026-12-08, Bug 1): refs this date-row once
+  // published and pushed, later replaced by a same-day replacement.
+  // Optional: rows repaired before the migration carry no list.
+  superseded_hadith_refs?: unknown;
 };
 
 export type GateInput = {
@@ -618,6 +622,22 @@ export function evalDuplicatePrevention(input: GateInput): GateValidationResult 
   for (const r of history) {
     if ((r.hadith_cycle ?? 1) === hadithCycle && r.hadith_ref === input.hadithRef) {
       return fail(id, `hadith ${input.hadithRef} already published in hadith_cycle ${hadithCycle} (${r.kolkata_date})`);
+    }
+  }
+  // Superseded hadiths (2026-12-08, Bug 1): mirrors the edge gate —
+  // a hadith a date-row once published and pushed, later replaced by
+  // a same-day replacement, must not be re-published within 14 days
+  // (Bukhari 6530, 2026-12-07 -> 2026-12-08).
+  if (input.hadithRef) {
+    const dayMs = 86_400_000;
+    const todayMs = Date.parse(`${input.kolkataDate}T00:00:00Z`);
+    for (const r of history) {
+      if (!Array.isArray(r.superseded_hadith_refs)) continue;
+      if (!(r.superseded_hadith_refs as unknown[]).includes(input.hadithRef)) continue;
+      const gap = Math.round((todayMs - Date.parse(`${r.kolkata_date}T00:00:00Z`)) / dayMs);
+      if (gap >= 0 && gap <= 14) {
+        return fail(id, `hadith ${input.hadithRef} was published and replaced on ${r.kolkata_date} (${gap} day(s) ago) — inside the 14-day superseded window; BLOCKED`);
+      }
     }
   }
   const refs = new Set(input.cards.map((c) => c.recordRef));
