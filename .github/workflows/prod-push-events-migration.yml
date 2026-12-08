@@ -1,0 +1,185 @@
+name: Production Migration — push notification events table + stats view (manual)
+
+# Applies the Push Notification Engine migration 202612070001 to
+# PRODUCTION (noor-backend, llicfiepatzgllmjhzbw):
+#   * Table public.daily_content_notification_events (click / dismiss /
+#     open / read events, written by the Edge Function service role only)
+#   * View public.daily_content_notification_stats (delivered, clicks,
+#     opens, reads, dismisses, CTR — NULL when nothing delivered)
+#
+# ADDITIVE ONLY: CREATE TABLE IF NOT EXISTS + CREATE INDEX IF NOT EXISTS
+# + CREATE OR REPLACE VIEW. No existing table, row, or column is modified.
+# No publication is planned, rendered, published, or pushed. No push is
+# sent. The 2026-12-07 published row (Bukhari 5624) is untouched.
+#
+# RLS is enabled on the new table with NO policies by design: the anon
+# key cannot read or write it; only the service-role key (the Edge
+# Function's record_notification_event action) inserts. The view is
+# read through the service role.
+#
+# Owner approved the Push Engine production cutover on 2026-12-07
+# ("বাড়তি ঝামেলা না করে, প্রোডাকশন তে cutover করে যাচাই করুণ").
+# Manual dispatch only, with confirm=true. Idempotent: safe to re-run.
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: 'Type true to apply migration 202612070001 to production'
+        required: true
+        default: "false"
+
+jobs:
+  prod-push-events-migration:
+    if: ${{ inputs.confirm == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      PROJECT_REF: llicfiepatzgllmjhzbw
+    steps:
+      - name: Validate inputs and secrets
+        run: |
+          if [ -z "${{ secrets.SUPABASE_ACCESS_TOKEN }}" ]; then
+            echo "SUPABASE_ACCESS_TOKEN is not set as a repository secret."
+            exit 1
+          fi
+
+      - name: Apply migration 202612070001 to production
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+        run: |
+          python3 - <<'PYEOF'
+          import json, os, sys, urllib.request, urllib.error
+
+          TOKEN = os.environ["SUPABASE_ACCESS_TOKEN"]
+          REF = os.environ["PROJECT_REF"]
+          API = f"https://api.supabase.com/v1/projects/{REF}/database/query"
+
+          def sql(q, label, show_result=True, limit=3000):
+              body = json.dumps({"query": q}).encode()
+              req = urllib.request.Request(API, data=body, method="POST",
+                  headers={"Authorization": f"Bearer {TOKEN}",
+                           "Content-Type": "application/json"})
+              try:
+                  with urllib.request.urlopen(req, timeout=60) as r:
+                      print(f"HTTP: {r.status}")
+                      res = json.load(r)
+              except urllib.error.HTTPError as e:
+                  print(f"HTTP: {e.code}")
+                  print("FAILED:", e.read().decode()[:500])
+                  return None
+              print(f"--- {label} ---")
+              if show_result:
+                  print(json.dumps(res, ensure_ascii=False)[:limit])
+              return res
+
+          # ---- A. Pre-state (read-only): does the table/view already exist? ----
+          r = sql("SELECT table_name FROM information_schema.tables "
+                  "WHERE table_schema = 'public' "
+                  "AND table_name IN ('daily_content_notification_events');",
+                  "A1 pre-state table")
+          if r is None: sys.exit(1)
+          r = sql("SELECT viewname FROM pg_views "
+                  "WHERE schemaname = 'public' "
+                  "AND viewname = 'daily_content_notification_stats';",
+                  "A2 pre-state view")
+          if r is None: sys.exit(1)
+          print("A OK: pre-state recorded (empty = not yet applied).")
+
+          # ---- B. Apply the migration (exact statements from
+          # supabase/migrations/202612070001_daily_content_notification_events.sql
+          # on main @ 6b2bc37). Additive only; each statement is idempotent.
+          STATEMENTS = [
+              ("B1 create events table",
+               "create table if not exists public.daily_content_notification_events ("
+               "  id              uuid primary key default gen_random_uuid(),"
+               "  publication_id  uuid not null references public.daily_content_publications(id) on delete cascade,"
+               "  device_id       text,"
+               "  event_type      text not null check (event_type in ('click', 'dismiss', 'open', 'read')),"
+               "  deep_link       text,"
+               "  created_at      timestamptz not null default now()"
+               ");"),
+              ("B2 index (publication_id, event_type)",
+               "create index if not exists idx_daily_notif_events_pub_type "
+               "on public.daily_content_notification_events (publication_id, event_type);"),
+              ("B3 index (publication_id, device_id, event_type)",
+               "create index if not exists idx_daily_notif_events_pub_device_type "
+               "on public.daily_content_notification_events (publication_id, device_id, event_type);"),
+              ("B4 enable RLS (no policies by design)",
+               "alter table public.daily_content_notification_events enable row level security;"),
+              ("B5 create/replace stats view",
+               "create or replace view public.daily_content_notification_stats as "
+               "select "
+               "  p.id as publication_id, "
+               "  p.kolkata_date, "
+               "  (select count(*) from public.daily_content_deliveries d "
+               "    where d.publication_id = p.id and d.status = 'sent') as delivered, "
+               "  (select count(distinct coalesce(e.device_id, 'anon:' || e.id::text)) "
+               "     from public.daily_content_notification_events e "
+               "    where e.publication_id = p.id and e.event_type = 'click') as clicks, "
+               "  (select count(*) from public.daily_content_notification_events e "
+               "    where e.publication_id = p.id and e.event_type = 'open') as opens, "
+               "  (select count(*) from public.daily_content_notification_events e "
+               "    where e.publication_id = p.id and e.event_type = 'read') as reads, "
+               "  (select count(*) from public.daily_content_notification_events e "
+               "    where e.publication_id = p.id and e.event_type = 'dismiss') as dismisses, "
+               "  case "
+               "    when (select count(*) from public.daily_content_deliveries d "
+               "           where d.publication_id = p.id and d.status = 'sent') > 0 "
+               "    then round(100.0 "
+               "      * (select count(distinct coalesce(e.device_id, 'anon:' || e.id::text)) "
+               "           from public.daily_content_notification_events e "
+               "          where e.publication_id = p.id and e.event_type = 'click') "
+               "      / (select count(*) from public.daily_content_deliveries d "
+               "           where d.publication_id = p.id and d.status = 'sent'), 1) "
+               "    else null end as ctr_pct "
+               "from public.daily_content_publications p;"),
+          ]
+          for label, stmt in STATEMENTS:
+              r = sql(stmt, label, show_result=False)
+              if r is None:
+                  print(f"{label} FAILED."); sys.exit(1)
+          print("B OK: all 5 migration statements applied.")
+
+          # ---- C. Verify (read-only) ----
+          r = sql("SELECT column_name, data_type FROM information_schema.columns "
+                  "WHERE table_schema = 'public' "
+                  "AND table_name = 'daily_content_notification_events' "
+                  "ORDER BY ordinal_position;",
+                  "C1 table columns")
+          if r is None: sys.exit(1)
+          cols = [row["column_name"] for row in r]
+          if cols != ["id", "publication_id", "device_id", "event_type", "deep_link", "created_at"]:
+              print("C1 FAIL: unexpected columns:", cols); sys.exit(1)
+          r = sql("SELECT relrowsecurity FROM pg_class "
+                  "WHERE relname = 'daily_content_notification_events';",
+                  "C2 RLS enabled")
+          if r is None: sys.exit(1)
+          if not r or r[0].get("relrowsecurity") is not True:
+              print("C2 FAIL: RLS not enabled:", r); sys.exit(1)
+          r = sql("SELECT count(*) AS n FROM pg_policies "
+                  "WHERE tablename = 'daily_content_notification_events';",
+                  "C3 no policies by design")
+          if r is None: sys.exit(1)
+          if r[0].get("n") != 0:
+              print("C3 FAIL: unexpected policies:", r); sys.exit(1)
+          r = sql("SELECT schemaname, viewname FROM pg_views "
+                  "WHERE schemaname = 'public' "
+                  "AND viewname = 'daily_content_notification_stats';",
+                  "C4 stats view exists")
+          if r is None: sys.exit(1)
+          if not r:
+              print("C4 FAIL: stats view missing."); sys.exit(1)
+          r = sql("SELECT publication_id, kolkata_date, delivered, clicks, opens, reads, dismisses, ctr_pct "
+                  "FROM public.daily_content_notification_stats "
+                  "WHERE kolkata_date = '2026-12-07';",
+                  "C5 stats view reads (today's row, no events yet)")
+          if r is None: sys.exit(1)
+          if not r or r[0].get("delivered") != 9 or r[0].get("ctr_pct") is not None:
+              print("C5 FAIL: unexpected stats for today:", r); sys.exit(1)
+          print("C OK: table (6 columns) + RLS on + 0 policies + stats view exist; "
+                "today's row reads delivered=9, clicks=0, ctr_pct=NULL (no events yet).")
+
+          print("VERDICT: PASS — migration 202612070001 applied to production.")
+          print("No existing data was modified. No publication, poster, or push was touched.")
+          PYEOF

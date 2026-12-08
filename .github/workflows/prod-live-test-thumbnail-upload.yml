@@ -1,0 +1,158 @@
+name: Production Live Test — make + upload today's thumbnail (manual)
+
+# ONE-OFF: make today's (2026-12-07) push thumbnail and upload it to
+# production storage. The owner saw the live-test title arrive but no
+# thumbnail, because daily-content-posters/2026-12-07/thumbnail.jpg
+# does NOT exist — today's poster was rendered before the thumbnail
+# step was added to the production poster workflow.
+#
+# This workflow makes the thumbnail from the same scene asset the
+# poster used (guidance-path, scene bg-guidance-path.jpg) with the
+# same script the poster workflow uses (make-thumbnail.mjs,
+# centre-crop 1024x512, quality 80→70→60, ≤200 KB), uploads it to
+# daily-content-posters/2026-12-07/thumbnail.jpg with the same
+# uploader the poster workflow uses (upload-poster.mjs, which already
+# verifies the public URL serves the uploaded bytes), then
+# independently verifies the public URL (HTTP 200, Content-Length,
+# SHA-256) before reporting success.
+#
+# FAIL HARD on any failure — unlike the poster workflow, there is no
+# Text Only fallback here: this workflow's whole purpose is the
+# thumbnail. A failure means STOP; the re-send (with thumbnail) must
+# NOT run until this workflow has succeeded.
+#
+# Safety:
+#   - Production only (llicfiepatzgllmjhzbw). No publication row,
+#     poster, or push is touched. The only production write is the
+#     thumbnail object itself (upsert to a deterministic path).
+#   - No token values, endpoints, secrets, or keys are printed.
+#   - The 19:30 IST schedule and the 2026-12-08 automatic publish
+#     are unaffected. From tomorrow the thumbnail is produced
+#     automatically by the poster workflow; this is a one-off for
+#     today only.
+#
+# Inputs: confirm=true.
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: 'Type true to make + upload the 2026-12-07 thumbnail'
+        required: true
+        default: "false"
+
+permissions:
+  contents: read
+
+jobs:
+  prod-live-test-thumbnail-upload:
+    if: ${{ inputs.confirm == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      PROJECT_REF: llicfiepatzgllmjhzbw
+      PROD_URL: https://llicfiepatzgllmjhzbw.supabase.co
+      DATE: 2026-12-07
+      SCENE: guidance-path
+      THUMBNAIL_URL: https://llicfiepatzgllmjhzbw.supabase.co/storage/v1/object/public/daily-content-posters/2026-12-07/thumbnail.jpg
+    steps:
+      - name: Validate inputs and secrets
+        run: |
+          set -euo pipefail
+          if [ -z "${{ secrets.PROD_ANON_KEY }}" ]; then echo "PROD_ANON_KEY is not set."; exit 1; fi
+          if [ -z "${{ secrets.PROD_ADMIN_EMAIL }}" ]; then echo "PROD_ADMIN_EMAIL is not set."; exit 1; fi
+          if [ -z "${{ secrets.PROD_ADMIN_PASSWORD }}" ]; then echo "PROD_ADMIN_PASSWORD is not set."; exit 1; fi
+          echo "::add-mask::${{ secrets.PROD_ANON_KEY }}"
+          echo "::add-mask::${{ secrets.PROD_ADMIN_PASSWORD }}"
+          echo "Inputs validated; secrets present (values never shown)."
+          echo "Target: production only (llicfiepatzgllmjhzbw), date 2026-12-07, scene guidance-path."
+
+      - name: Checkout main code
+        uses: actions/checkout@v4
+
+      - name: Setup Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install dependencies
+        run: |
+          set -euo pipefail
+          npm ci --no-audit --no-fund
+
+      - name: Make thumbnail (fail hard)
+        run: |
+          set -euo pipefail
+          mkdir -p poster-out
+          node scripts/daily-content/poster/make-thumbnail.mjs --scene "$SCENE" --out poster-out/thumbnail.jpg > poster-out/thumbnail.json
+          cat poster-out/thumbnail.json
+          python3 - <<'PYEOF'
+          import json
+          s = json.load(open("poster-out/thumbnail.json"))
+          assert s["width"] == 1024 and s["height"] == 512, s
+          assert s["bytes"] <= 204800, s
+          print(f"THUMBNAIL MADE: {s['bytes']} bytes, quality {s['quality']}, 1024x512, scene {s['scene']}")
+          PYEOF
+          sha256sum poster-out/thumbnail.jpg
+
+      - name: Upload thumbnail (fail hard)
+        env:
+          PROD_ANON_KEY: ${{ secrets.PROD_ANON_KEY }}
+          PROD_ADMIN_EMAIL: ${{ secrets.PROD_ADMIN_EMAIL }}
+          PROD_ADMIN_PASSWORD: ${{ secrets.PROD_ADMIN_PASSWORD }}
+        run: |
+          set -euo pipefail
+          node scripts/daily-content/poster/upload-poster.mjs \
+            --file poster-out/thumbnail.jpg \
+            --object-path "$DATE/thumbnail.jpg" \
+            --supabase-url "$PROD_URL" \
+            --anon-key "$PROD_ANON_KEY" \
+            --admin-email "$PROD_ADMIN_EMAIL" \
+            --admin-password "$PROD_ADMIN_PASSWORD" > poster-out/upload-thumbnail.json
+          cat poster-out/upload-thumbnail.json
+          python3 - <<'PYEOF'
+          import json
+          r = json.load(open("poster-out/upload-thumbnail.json"))
+          assert r.get("ok") is True, r
+          assert r.get("objectPath") == "2026-12-07/thumbnail.jpg", r
+          print(f"UPLOAD OK: {r['publicUrl']} ({r['bytes']} bytes, sha256 {r['checksum']})")
+          PYEOF
+
+      - name: Independently verify the public URL (fail hard)
+        run: |
+          set -euo pipefail
+          LOCAL_BYTES=$(stat -c%s poster-out/thumbnail.jpg)
+          LOCAL_SHA=$(sha256sum poster-out/thumbnail.jpg | awk '{print $1}')
+          echo "Local thumbnail: $LOCAL_BYTES bytes, sha256 $LOCAL_SHA"
+          # 1. HEAD: require HTTP 200 and Content-Length == local bytes.
+          #    One 60s retry covers stale edge propagation right after upsert.
+          head_ok() {
+            local code clen
+            code=$(curl -s -o /dev/null -w "%{http_code}" -I "$THUMBNAIL_URL")
+            [ "$code" = "200" ] || return 1
+            clen=$(curl -sI "$THUMBNAIL_URL" | grep -i '^content-length:' | tr -d '\r' | awk '{print $2}')
+            [ "$clen" = "$LOCAL_BYTES" ]
+          }
+          if ! head_ok; then
+            echo "HEAD check failed on first try (possible stale edge) — waiting 60s and re-checking once."
+            sleep 60
+            head_ok || { echo "HEAD CHECK FAIL: public URL is not HTTP 200 with Content-Length $LOCAL_BYTES"; exit 1; }
+          fi
+          echo "HEAD OK: HTTP 200, Content-Length $LOCAL_BYTES."
+          # 2. GET + SHA-256: the fetched bytes must be byte-identical.
+          #    One 60s retry covers stale edge propagation.
+          get_ok() {
+            curl -s "$THUMBNAIL_URL" -o /tmp/fetched-thumbnail.jpg
+            local fetched_sha
+            fetched_sha=$(sha256sum /tmp/fetched-thumbnail.jpg | awk '{print $1}')
+            echo "Fetched sha256: $fetched_sha"
+            [ "$fetched_sha" = "$LOCAL_SHA" ]
+          }
+          if ! get_ok; then
+            echo "SHA mismatch on first fetch (possible stale edge) — waiting 60s and re-fetching once."
+            sleep 60
+            get_ok || { echo "SHA-256 MISMATCH after retry: fetched bytes differ from local thumbnail"; exit 1; }
+          fi
+          echo "THUMBNAIL LIVE: $THUMBNAIL_URL ($LOCAL_BYTES bytes, sha256 $LOCAL_SHA)"
+          echo "The re-send (with thumbnail) may now run."

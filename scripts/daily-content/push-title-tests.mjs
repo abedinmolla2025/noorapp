@@ -130,6 +130,13 @@ const edgeMod = await import(pathToFileURL(edgeJs).href);
 const {
   generatePushTitleBody,
   buildPushBody,
+  buildPushLesson,
+  appendPushCta,
+  pushCtaForVariant,
+  stripPushCta,
+  pushBodyHasCta,
+  PUSH_CTA_BY_VARIANT,
+  PUSH_CTA_POOL,
   buildAiTitlePrompt,
   parseAiTitleJson,
   classifyAiHttpError,
@@ -237,16 +244,138 @@ await t("deterministic: hold when the topic cannot ground a title", async () => 
   assert.ok(!r.title.includes("আজকের হাদিস"));
 });
 
-await t("deterministic: body uses the first complete lesson sentence", async () => {
-  const body = buildPushBody(TOPIC_BN, LESSONS);
-  assert.equal(body, "ঘুমানোর আগে বাতি নিভিয়ে দেওয়া উচিত।");
+await t("deterministic: body uses the first complete lesson sentence + variant CTA", async () => {
+  // 2026-12-07 is day-of-year 341 (odd) -> the first CTA of the
+  // variant's family. Variant B's first CTA is the encouraging one.
+  const body = buildPushBody(TOPIC_BN, LESSONS, "b", "2026-12-07");
+  assert.equal(body, "ঘুমানোর আগে বাতি নিভিয়ে দেওয়া উচিত। তবে আর দেরি কেন, এখনই হাদিসটি পড়ে নিন।");
   // A lesson with no sentence-ending punctuation falls back to the
-  // fixed topic template (never truncated mid-sentence).
-  const fallback = buildPushBody(TOPIC_BN, ["ঘুমানোর আগে বাতি নিভিয়ে দেওয়া উচিত কিন্তু"]);
-  assert.equal(fallback, `${TOPIC_BN} সম্পর্কে রাসুলুল্লাহ ﷺ-এর শিক্ষা জানুন।`);
+  // fixed topic template (never truncated mid-sentence) + CTA.
+  const fallback = buildPushBody(TOPIC_BN, ["ঘুমানোর আগে বাতি নিভিয়ে দেওয়া উচিত কিন্তু"], "b", "2026-12-07");
+  assert.equal(fallback, `${TOPIC_BN} সম্পর্কে রাসুলুল্লাহ ﷺ-এর শিক্ষা জানুন। তবে আর দেরি কেন, এখনই হাদিসটি পড়ে নিন।`);
   // A body that cannot fit even as the fixed template returns null.
-  const tooLong = buildPushBody("অ".repeat(200), null);
+  const tooLong = buildPushBody("অ".repeat(200), null, "b", "2026-12-07");
   assert.equal(tooLong, null);
+  // The lesson part alone (without the CTA) is the first sentence.
+  assert.equal(buildPushLesson(TOPIC_BN, LESSONS), "ঘুমানোর আগে বাতি নিভিয়ে দেওয়া উচিত।");
+});
+
+// ---- CTA (call-to-action) line in the push body (2026-12-07) ----
+// The owner's 3 lines were EXAMPLES of the type of line to add.
+// The system picks the CTA that pairs with the generated title's
+// variant (A direct, B educational/emotional, C curiosity) — it is
+// NOT a blind date rotation. Within a variant that has 2 CTAs, the
+// day-of-year alternates them; variant C has only one natural CTA.
+
+await t("CTA: the CTA matches the title variant (A direct, B encouraging, C curiosity)", async () => {
+  // 2026-12-07 is day-of-year 341 (odd) -> the first CTA of each
+  // variant's family.
+  assert.equal(
+    buildPushBody(TOPIC_BN, LESSONS, "a", "2026-12-07"),
+    "ঘুমানোর আগে বাতি নিভিয়ে দেওয়া উচিত। সম্পূর্ণ হাদীসটি এখনই পড়তে এখানে ক্লিক করুন।",
+  );
+  assert.equal(
+    buildPushBody(TOPIC_BN, LESSONS, "b", "2026-12-07"),
+    "ঘুমানোর আগে বাতি নিভিয়ে দেওয়া উচিত। তবে আর দেরি কেন, এখনই হাদিসটি পড়ে নিন।",
+  );
+  assert.equal(
+    buildPushBody(TOPIC_BN, LESSONS, "c", "2026-12-07"),
+    "ঘুমানোর আগে বাতি নিভিয়ে দেওয়া উচিত। জানতে হলে এখনই হাদিসটি পড়ুন।",
+  );
+});
+
+await t("CTA: within a variant the CTA alternates by date; C has only one", async () => {
+  // Day 341 (2026-12-07) -> index 0; day 342 (2026-12-08) -> index 1.
+  assert.equal(pushCtaForVariant("a", "2026-12-07"), "সম্পূর্ণ হাদীসটি এখনই পড়তে এখানে ক্লিক করুন।");
+  assert.equal(pushCtaForVariant("a", "2026-12-08"), "পুরো হাদিসটি পড়তে এখনই ক্লিক করুন।");
+  assert.equal(pushCtaForVariant("b", "2026-12-07"), "তবে আর দেরি কেন, এখনই হাদিসটি পড়ে নিন।");
+  assert.equal(pushCtaForVariant("b", "2026-12-08"), "এখনই পড়ুন, পুরো শিক্ষাটি জানুন।");
+  assert.equal(pushCtaForVariant("c", "2026-12-07"), "জানতে হলে এখনই হাদিসটি পড়ুন।");
+  assert.equal(pushCtaForVariant("c", "2026-12-08"), "জানতে হলে এখনই হাদিসটি পড়ুন।");
+  // A missing/invalid date falls back to the family's first CTA.
+  assert.equal(pushCtaForVariant("a"), "সম্পূর্ণ হাদীসটি এখনই পড়তে এখানে ক্লিক করুন।");
+  assert.equal(pushCtaForVariant("b", "not-a-date"), "তবে আর দেরি কেন, এখনই হাদিসটি পড়ে নিন।");
+});
+
+await t("CTA: generatePushTitleBody appends the CTA of its own variant", async () => {
+  const r = await generatePushTitleBody({
+    topicBn: TOPIC_BN,
+    topicId: "guidance",
+    lessonsBn: LESSONS,
+    bengali: BENGALI,
+    recentTitles: [],
+    previousTitleVariant: null,
+    kolkataDate: "2026-12-07",
+  });
+  assert.ok(r);
+  // The deterministic selection picks B (7 words, score 6) for
+  // this topic, so the body must end with B's CTA for 2026-12-07.
+  assert.equal(r.variant, "b");
+  assert.ok(r.body.endsWith("তবে আর দেরি কেন, এখনই হাদিসটি পড়ে নিন।"), `body must end with B's CTA, got ${r.body}`);
+  assert.ok(r.body.length <= 120, "body must fit in 120 chars with the CTA");
+  assert.ok(r.body.endsWith("।"), "body must end in a complete sentence");
+  assert.ok(pushBodyHasCta(r.body), "the generated body must carry a pool CTA");
+  // The next day the same variant uses B's other CTA.
+  const r2 = await generatePushTitleBody({
+    topicBn: TOPIC_BN,
+    topicId: "guidance",
+    lessonsBn: LESSONS,
+    bengali: BENGALI,
+    recentTitles: [],
+    previousTitleVariant: null,
+    kolkataDate: "2026-12-08",
+  });
+  assert.ok(r2);
+  assert.equal(r2.variant, "b");
+  assert.ok(r2.body.endsWith("এখনই পড়ুন, পুরো শিক্ষাটি জানুন।"), `next day B must use its other CTA, got ${r2.body}`);
+});
+
+await t("CTA: a long lesson is shortened so the CTA fits; body stays ≤120", async () => {
+  // A first sentence of ~95 chars: too long for variant A's longest
+  // CTA (45 chars, budget 74), so it is shortened at a space.
+  const longLesson = ["ঘুমানোর আগে বাতি নিভিয়ে দেওয়া উচিত এবং আগুন থেকে নিরাপদ থাকার জন্য সবসময় সতর্ক থাকতে হবে।"];
+  const body = buildPushBody(TOPIC_BN, longLesson, "a", "2026-12-07");
+  assert.ok(body, "a long lesson must still produce a body");
+  assert.ok(body.length <= 120, `body must fit in 120 chars, got ${body.length}: ${body}`);
+  assert.ok(body.endsWith("সম্পূর্ণ হাদীসটি এখনই পড়তে এখানে ক্লিক করুন।"), "the body must end with A's CTA");
+  assert.ok(!body.includes("  "), "no double spaces after shortening");
+  assert.ok(body.startsWith("ঘুমানোর আগে বাতি নিভিয়ে দেওয়া উচিত"), "the lesson's beginning is kept");
+  // The same long lesson with the shortest CTA (C, 29 chars) keeps
+  // more of the lesson.
+  const bodyC = buildPushBody(TOPIC_BN, longLesson, "c", "2026-12-07");
+  assert.ok(bodyC);
+  assert.ok(bodyC.length <= 120);
+  assert.ok(bodyC.endsWith("জানতে হলে এখনই হাদিসটি পড়ুন।"));
+  assert.ok(
+    stripPushCta(bodyC).length >= stripPushCta(body).length,
+    "a shorter CTA keeps at least as much of the lesson",
+  );
+});
+
+await t("CTA: helpers — pool, strip, presence", async () => {
+  assert.equal(PUSH_CTA_POOL.length, 5, "the pool has 5 lines");
+  for (const cta of PUSH_CTA_POOL) {
+    assert.ok(isBengaliOnlyText(cta), `CTA must be Bengali-only: ${cta}`);
+    assert.ok(cta.endsWith("।"), `CTA must end with ।: ${cta}`);
+    // No CTA promises a reward, uses fear, or creates false urgency.
+    assert.ok(!/সওয়াব (পাবেন|পাওয়া|মিলবে|পেতে)/.test(cta), `no reward promise: ${cta}`);
+    assert.ok(!/জান্নাত (পাবেন|নিশ্চিত)|জাহান্নাম/.test(cta), `no fear: ${cta}`);
+    assert.ok(!/মিস করবেন না|না পড়লে|শুধু আজ|১০০%|100%/.test(cta), `no false urgency: ${cta}`);
+  }
+  assert.equal(PUSH_CTA_BY_VARIANT.a.length, 2);
+  assert.equal(PUSH_CTA_BY_VARIANT.b.length, 2);
+  assert.equal(PUSH_CTA_BY_VARIANT.c.length, 1);
+  assert.equal(PUSH_CTA_BY_VARIANT.a[0], "সম্পূর্ণ হাদীসটি এখনই পড়তে এখানে ক্লিক করুন।", "A's first CTA is the owner's line");
+  assert.equal(PUSH_CTA_BY_VARIANT.b[0], "তবে আর দেরি কেন, এখনই হাদিসটি পড়ে নিন।", "B's first CTA is the owner's line");
+  assert.equal(PUSH_CTA_BY_VARIANT.c[0], "জানতে হলে এখনই হাদিসটি পড়ুন।", "C's CTA is the owner's line");
+  const body = "ঘুমানোর আগে বাতি নিভিয়ে দেওয়া উচিত। তবে আর দেরি কেন, এখনই হাদিসটি পড়ে নিন।";
+  assert.equal(stripPushCta(body), "ঘুমানোর আগে বাতি নিভিয়ে দেওয়া উচিত।");
+  assert.equal(stripPushCta("ঘুমানোর আগে বাতি নিভিয়ে দেওয়া উচিত।"), "ঘুমানোর আগে বাতি নিভিয়ে দেওয়া উচিত।");
+  assert.equal(pushBodyHasCta(body), true);
+  assert.equal(pushBodyHasCta("ঘুমানোর আগে বাতি নিভিয়ে দেওয়া উচিত।"), false);
+  // appendPushCta: a lesson that cannot fit even shortened returns null (hold).
+  assert.equal(appendPushCta("", "a", "2026-12-07"), null);
+  assert.equal(appendPushCta("অ".repeat(200), "a", "2026-12-07"), null);
 });
 
 await t("deterministic: title helpers (word count, Bengali-only, variant detect)", async () => {
@@ -535,10 +664,35 @@ await t("V4: a bare topic word (সওয়াব) from topic_bn passes", async
   assert.equal(r.pass, true);
 });
 
+await t("CTA: the CTA itself is not flagged as clickbait by V4", async () => {
+  // The A CTA contains "ক্লিক করুন" and the B CTA contains
+  // "এখনই পড়ুন" — both are clickbait patterns. They are the
+  // owner's own wording, so V4 must exempt the trailing CTA and
+  // judge only the lesson/title.
+  const input = gateBase({
+    title: "রাসুলুল্লাহ ﷺ শেখালেন: ঘুমানোর আগে বাতি নেভানো",
+    body: "ঘুমানোর আগে বাতি নিভিয়ে দেওয়া উচিত। সম্পূর্ণ হাদীসটি এখনই পড়তে এখানে ক্লিক করুন।",
+    deep_link: "/hadith/h/bukhari-74-5624",
+    primary_topic: "guidance",
+  });
+  const r = gateEvalFabricatedClaimsDetection(input);
+  assert.equal(r.pass, true, `V4 must not flag the owner's CTA, got ${r.detail}`);
+  // But the same phrase in the LESSON (not the CTA) still fails.
+  const bad = gateBase({
+    title: "রাসুলুল্লাহ ﷺ শেখালেন: ঘুমানোর আগে বাতি নেভানো",
+    body: "এখনই পড়ুন। তবে আর দেরি কেন, এখনই হাদিসটি পড়ে নিন।",
+    deep_link: "/hadith/h/bukhari-74-5624",
+    primary_topic: "guidance",
+  });
+  const r2 = gateEvalFabricatedClaimsDetection(bad);
+  assert.equal(r2.pass, false);
+  assert.ok(r2.detail.includes("clickbait"));
+});
+
 await t("V6: generated title passes (topic, length, Bengali, body, deep link)", async () => {
   const input = gateBase({
     title: "রাসুলুল্লাহ ﷺ শেখালেন: ঘুমানোর আগে বাতি নেভানো",
-    body: "ঘুমানোর আগে বাতি নিভিয়ে দেওয়া উচিত।",
+    body: "ঘুমানোর আগে বাতি নিভিয়ে দেওয়া উচিত। তবে আর দেরি কেন, এখনই হাদিসটি পড়ে নিন।",
     deep_link: "/hadith/h/bukhari-74-5624",
     primary_topic: "guidance",
   });
@@ -549,7 +703,7 @@ await t("V6: generated title passes (topic, length, Bengali, body, deep link)", 
 await t("V6: generic book-page deep link fails", async () => {
   const input = gateBase({
     title: "রাসুলুল্লাহ ﷺ শেখালেন: ঘুমানোর আগে বাতি নেভানো",
-    body: "ঘুমানোর আগে বাতি নিভিয়ে দেওয়া উচিত।",
+    body: "ঘুমানোর আগে বাতি নিভিয়ে দেওয়া উচিত। তবে আর দেরি কেন, এখনই হাদিসটি পড়ে নিন।",
     deep_link: "/hadith/sahih-bukhari/bangla",
     primary_topic: "guidance",
   });
@@ -572,12 +726,24 @@ await t("V6: incomplete body fails", async () => {
 await t("V6: missing primary_topic fails closed", async () => {
   const input = gateBase({
     title: "রাসুলুল্লাহ ﷺ শেখালেন: ঘুমানোর আগে বাতি নেভানো",
-    body: "ঘুমানোর আগে বাতি নিভিয়ে দেওয়া উচিত।",
+    body: "ঘুমানোর আগে বাতি নিভিয়ে দেওয়া উচিত। তবে আর দেরি কেন, এখনই হাদিসটি পড়ে নিন।",
     deep_link: "/hadith/h/bukhari-74-5624",
   });
   const r = gateEvalBengaliReadabilityImageQuality(input);
   assert.equal(r.pass, false);
   assert.ok(r.detail.includes("primary_topic"));
+});
+
+await t("CTA: a body without a CTA fails V6", async () => {
+  const input = gateBase({
+    title: "রাসুলুল্লাহ ﷺ শেখালেন: ঘুমানোর আগে বাতি নেভানো",
+    body: "ঘুমানোর আগে বাতি নিভিয়ে দেওয়া উচিত।",
+    deep_link: "/hadith/h/bukhari-74-5624",
+    primary_topic: "guidance",
+  });
+  const r = gateEvalBengaliReadabilityImageQuality(input);
+  assert.equal(r.pass, false);
+  assert.ok(r.detail.includes("CTA"), `expected a CTA reason, got ${r.detail}`);
 });
 
 await t("V7: exact title repeat in 14 days fails", async () => {
@@ -616,7 +782,7 @@ await t("V7: same variant as yesterday fails", async () => {
 const resumeHadith = { canonicalLink: "/hadith/h/bukhari-1-1", topicBn: "দৈনন্দিন জীবন" };
 const resumeValidPush = {
   title: "দৈনন্দিন জীবনে সৎ থাকার শিক্ষা",
-  body: "দৈনন্দিন জীবনে সৎ থাকতে হবে।",
+  body: "দৈনন্দিন জীবনে সৎ থাকতে হবে। তবে আর দেরি কেন, এখনই হাদিসটি পড়ে নিন।",
   deep_link: "/hadith/h/bukhari-1-1",
   primary_topic: "intentions",
 };
@@ -674,6 +840,14 @@ await t("resume: null / empty push is rejected", async () => {
   assert.ok(typeof validateStoredPushForResume(null, resumeHadith) === "string");
   assert.ok(typeof validateStoredPushForResume({ title: "", body: "" }, resumeHadith) === "string");
   assert.ok(typeof validateStoredPushForResume({ title: "দৈনন্দিন জীবনে সৎ থাকার শিক্ষা" }, resumeHadith) === "string");
+});
+
+await t("CTA: a body without a CTA is rejected on resume", async () => {
+  const reason = validateStoredPushForResume(
+    { ...resumeValidPush, body: "দৈনন্দিন জীবনে সৎ থাকতে হবে।" },
+    resumeHadith,
+  );
+  assert.ok(typeof reason === "string" && reason.includes("CTA"), `expected a CTA reason, got ${reason}`);
 });
 
 // ---- drift guard: title client config must match _shared/ai-config.ts ----

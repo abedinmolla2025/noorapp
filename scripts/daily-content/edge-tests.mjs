@@ -541,8 +541,10 @@ const plannedPush = () => ({
   // hadithRow), so the title contains that topic text and the deep
   // link is its detail page. A stub title/body would fail V6 and
   // hold every publish-path test that uses this fixture.
+  // CTA (2026-12-07): the body ends with the variant-A CTA (the
+  // title is variant A, direct) — V6 requires a pool CTA.
   title: "দৈনন্দিন জীবনে সৎ থাকার শিক্ষা",
-  body: "দৈনন্দিন জীবনে সৎ থাকতে হবে।",
+  body: "দৈনন্দিন জীবনে সৎ থাকতে হবে। সম্পূর্ণ হাদীসটি এখনই পড়তে এখানে ক্লিক করুন।",
   deep_link: "/hadith/h/bukhari-1-1",
   primary_topic: "intentions",
   icon: "https://www.noorapp.in/notification-icon.png",
@@ -3537,7 +3539,7 @@ await t("edge gate: parity — lib gate and edge gate agree exactly on identical
     // title/body (Bengali, 3-12 words, complete body, known
     // primary_topic, hadith-specific deep link). A stub title/body
     // would fail V6 and the two gates would no longer agree.
-    push: { title: "দৈনন্দিন জীবনে সৎ থাকার শিক্ষা", body: "দৈনন্দিন জীবনে সৎ থাকতে হবে।", deep_link: "/hadith/h/bukhari-1-1", primary_topic: "intentions" },
+    push: { title: "দৈনন্দিন জীবনে সৎ থাকার শিক্ষা", body: "দৈনন্দিন জীবনে সৎ থাকতে হবে। সম্পূর্ণ হাদীসটি এখনই পড়তে এখানে ক্লিক করুন।", deep_link: "/hadith/h/bukhari-1-1", primary_topic: "intentions" },
     poster,
     liveHadith: { id: "h1", book_key: "bukhari", chapter_id: 1, hadith_number: 1, arabic: "ARABIC-H", bengali: "BENGALI-H", english: null, slug: "bukhari-1-1", topic_bn: "দৈনন্দিন জীবন", lessons_bn: ["দৈনন্দিন জীবনে সৎ থাকতে হবে।"] },
     liveDuas: {},
@@ -3581,7 +3583,7 @@ await t("edge gate: fallback mode — lib and edge agree (V5/V8 skipped, V6 push
     // Push Notification Engine (Phase B): the fixture push must be a
     // real, gate-passing push — the edge gate's V6 runs its push-text
     // half even in fallback mode, so a stub title/body would fail it.
-    push: { title: "দৈনন্দিন জীবনে সৎ থাকার শিক্ষা", body: "দৈনন্দিন জীবনে সৎ থাকতে হবে।", deep_link: "/hadith/h/bukhari-1-1", primary_topic: "intentions" },
+    push: { title: "দৈনন্দিন জীবনে সৎ থাকার শিক্ষা", body: "দৈনন্দিন জীবনে সৎ থাকতে হবে। সম্পূর্ণ হাদীসটি এখনই পড়তে এখানে ক্লিক করুন।", deep_link: "/hadith/h/bukhari-1-1", primary_topic: "intentions" },
     poster,
     liveHadith: { id: "h1", book_key: "bukhari", chapter_id: 1, hadith_number: 1, arabic: "ARABIC-H", bengali: "BENGALI-H", english: null, slug: "bukhari-1-1", topic_bn: "দৈনন্দিন জীবন", lessons_bn: ["দৈনন্দিন জীবনে সৎ থাকতে হবে।"] },
     liveDuas: {},

@@ -1,0 +1,108 @@
+name: Production Live Test — identify owner device + 5624 content (manual)
+
+# Read-only diagnostic for the Push Engine LIVE TEST (2026-12-07, owner
+# asked "একবার লাইভে টেষ্ট করুন আমি দেখতে চাই" — test it once live, I
+# want to see it). The test push must go to the OWNER'S device ONLY,
+# never to all 9 production subscribers.
+#
+# This workflow only READS state; it changes nothing, plans nothing,
+# publishes nothing, sends nothing, applies no migration. Production
+# project only (llicfiepatzgllmjhzbw). Manual dispatch only.
+#
+# It runs exactly four read-only SELECTs (no token values, no secret
+# values; device_id / user_id truncated to 8 chars in the output):
+#   1. device_push_tokens — device_id, platform, enabled, user_id,
+#      created_at, updated_at, newest first (to identify the owner's
+#      device: the one he uses daily, most recently updated, and/or
+#      linked to his admin user_id).
+#   2. Today's (2026-12-07) publication row — status, hadith_ref,
+#      stored push fields, published_at, recipients.
+#   3. Hadith bukhari-74-5624 — topic_bn, lessons_bn, bengali, slug
+#      (source text for the deterministic test title/body).
+#   4. Today's delivery rows — device_id + status (which devices got
+#      the 16:24 IST publish).
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: 'Type true to run this read-only diagnostic'
+        required: true
+        default: "false"
+
+jobs:
+  prod-live-test-diag:
+    if: ${{ inputs.confirm == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      PROJECT_REF: llicfiepatzgllmjhzbw
+    steps:
+      - name: Validate inputs and secrets
+        run: |
+          if [ -z "${{ secrets.SUPABASE_ACCESS_TOKEN }}" ]; then
+            echo "SUPABASE_ACCESS_TOKEN is not set as a repository secret."
+            exit 1
+          fi
+
+      - name: Read tokens + publication + hadith (read-only)
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+        run: |
+          python3 - <<'PYEOF'
+          import json, os, sys, urllib.request, urllib.error
+
+          TOKEN = os.environ["SUPABASE_ACCESS_TOKEN"]
+          REF = os.environ["PROJECT_REF"]
+          API = f"https://api.supabase.com/v1/projects/{REF}/database/query"
+
+          def sql(q, label):
+              body = json.dumps({"query": q}).encode()
+              req = urllib.request.Request(API, data=body, method="POST",
+                  headers={"Authorization": f"Bearer {TOKEN}",
+                           "Content-Type": "application/json"})
+              try:
+                  with urllib.request.urlopen(req, timeout=60) as resp:
+                      print(f"HTTP: {resp.status}")
+                      data = json.load(resp)
+              except urllib.error.HTTPError as e:
+                  print(f"HTTP: {e.code}")
+                  print("FAILED:", e.read().decode()[:500])
+                  sys.exit(1)
+              print(f"--- {label} ---")
+              print(json.dumps(data, indent=2, ensure_ascii=False))
+              return data
+
+          # 1. Push tokens (NO token values; ids truncated to 8 chars).
+          sql("SELECT left(id::text, 8) AS token_id8, "
+              "left(device_id, 8) AS device_id8, platform, enabled, "
+              "CASE WHEN user_id IS NULL THEN NULL ELSE left(user_id::text, 8) END AS user_id8, "
+              "created_at, updated_at "
+              "FROM device_push_tokens "
+              "ORDER BY updated_at DESC;",
+              "D1 device_push_tokens (newest first, no token values)")
+          # 2. Today's publication row.
+          sql("SELECT id, kolkata_date, status, hadith_ref, "
+              "push->>'title' AS push_title, "
+              "push->>'body' AS push_body, "
+              "push->>'deep_link' AS deep_link, "
+              "push->>'primary_topic' AS primary_topic, "
+              "push->>'title_source' AS title_source, "
+              "published_at, recipients_total, recipients_sent "
+              "FROM daily_content_publications "
+              "WHERE kolkata_date = '2026-12-07';",
+              "D2 publication 2026-12-07")
+          # 3. Hadith 5624 source text for the test title/body.
+          sql("SELECT id, slug, topic_bn, lessons_bn, "
+              "left(bengali, 600) AS bengali_600 "
+              "FROM hadiths WHERE id = 'bukhari-74-5624';",
+              "D3 hadith bukhari-74-5624")
+          # 4. Today's delivery rows (which devices got the 16:24 push).
+          sql("SELECT left(device_id, 8) AS device_id8, status, attempts, "
+              "left(coalesce(error, ''), 120) AS error120 "
+              "FROM daily_content_deliveries "
+              "WHERE publication_id = 'c564ede2-9b55-4a9a-92cf-91f5d45c558b' "
+              "ORDER BY created_at;",
+              "D4 delivery rows for today's publication")
+          print("DIAG DONE — read-only, nothing changed.")
+          PYEOF

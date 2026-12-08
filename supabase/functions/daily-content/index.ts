@@ -1839,12 +1839,116 @@ function scorePushTitle(title: string): number {
   return score;
 }
 
-/** Build the push body. The first complete sentence of the first
- *  lesson (complete = ends in ।/?/!, ≤110 chars, Bengali-only, no
- *  clickbait), else the fixed topic template. Returns null when even
- *  the fixed template exceeds 120 chars (the row is held). The body
- *  is never truncated mid-sentence. */
-export function buildPushBody(topicText: string, lessonsBn: string[] | null): string | null {
+// ---- Rotating CTA (call-to-action) line in the push body ----
+// Owner's direction, 2026-12-07 (corrected): his 3 lines were
+// EXAMPLES of the TYPE of line to add. The CTA must be chosen to
+// MATCH THE TITLE — the system decides which CTA pairs with the
+// title. It is NOT a blind date rotation. The engine generates 3
+// title variants (A direct, B educational/emotional, C curiosity),
+// and each variant has its own CTA family:
+//   A (direct)      -> a direct, complete-read CTA;
+//   B (educational) -> an encouraging CTA;
+//   C (curiosity)   -> a "to know, read now" CTA.
+// Within a variant that has 2 CTAs, the day-of-year alternates
+// them so the same variant does not always use the identical CTA.
+// Variant C has only one natural CTA, so it always uses it — a
+// poor match is never forced just for variety. No CTA promises a
+// reward, uses fear, or creates false urgency.
+
+/** CTA lines by title variant. The owner's 3 lines are the first
+ *  entry of A, B, and C respectively (verbatim); the second entry
+ *  of A and B is the same style, so a variant has an alternative. */
+export const PUSH_CTA_BY_VARIANT: Record<PushTitleVariant, string[]> = {
+  a: [
+    "সম্পূর্ণ হাদীসটি এখনই পড়তে এখানে ক্লিক করুন।",
+    "পুরো হাদিসটি পড়তে এখনই ক্লিক করুন।",
+  ],
+  b: [
+    "তবে আর দেরি কেন, এখনই হাদিসটি পড়ে নিন।",
+    "এখনই পড়ুন, পুরো শিক্ষাটি জানুন।",
+  ],
+  c: [
+    "জানতে হলে এখনই হাদিসটি পড়ুন।",
+  ],
+};
+
+/** The full CTA pool (all variants) — for the V6 presence check
+ *  and the clickbait exemption. */
+export const PUSH_CTA_POOL: string[] = [
+  ...PUSH_CTA_BY_VARIANT.a,
+  ...PUSH_CTA_BY_VARIANT.b,
+  ...PUSH_CTA_BY_VARIANT.c,
+];
+
+/** The CTA for a title variant on a given Kolkata date. The
+ *  variant picks the family; within the family the day-of-year
+ *  alternates (so the same variant does not always use the
+ *  identical CTA). Stable for a given date + variant — plan and
+ *  publish see the same CTA. A missing/invalid date falls back to
+ *  the family's first CTA. */
+export function pushCtaForVariant(variant: PushTitleVariant, kolkataDate?: string): string {
+  const list = PUSH_CTA_BY_VARIANT[variant] ?? PUSH_CTA_BY_VARIANT.a;
+  if (list.length <= 1) return list[0];
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(kolkataDate ?? "");
+  if (!m) return list[0];
+  const year = Number(m[1]);
+  const dt = new Date(Date.UTC(year, Number(m[2]) - 1, Number(m[3])));
+  const start = new Date(Date.UTC(year, 0, 1));
+  const dayOfYear = Math.floor((dt.getTime() - start.getTime()) / 86400000) + 1;
+  return list[(dayOfYear - 1) % list.length];
+}
+
+/** Remove a trailing CTA (one of PUSH_CTA_POOL) from a push body,
+ *  if present. The CTA is fixed, owner-approved text — not
+ *  generated content — so the clickbait / claim checks apply to
+ *  the lesson / title, not to the CTA (which contains "ক্লিক করুন"
+ *  / "এখনই পড়ুন" by the owner's own wording). Returns the body
+ *  without the CTA (trimmed), or the body unchanged when it does
+ *  not end with a pool CTA. */
+export function stripPushCta(body: string): string {
+  const t = body.trim();
+  for (const cta of PUSH_CTA_POOL) {
+    if (t === cta) return "";
+    if (t.endsWith(` ${cta}`)) return t.slice(0, t.length - cta.length - 1).trim();
+  }
+  return t;
+}
+
+/** Does the body end with one of the CTA pool lines? */
+export function pushBodyHasCta(body: string): boolean {
+  const t = body.trim();
+  return PUSH_CTA_POOL.some((cta) => t === cta || t.endsWith(` ${cta}`));
+}
+
+/** Shorten a lesson sentence to at most maxLen chars, cutting at
+ *  the last space within the cap (never mid-word). Returns null
+ *  when there is no clean cut (no space, or the result would be
+ *  too short to be meaningful). The result is a fragment — the
+ *  CTA that follows it supplies the sentence ending. */
+function shortenPushLesson(sentence: string, maxLen: number): string | null {
+  if (sentence.length <= maxLen) return sentence;
+  if (maxLen < 20) return null;
+  const cut = sentence.slice(0, maxLen);
+  const lastSpace = cut.lastIndexOf(" ");
+  if (lastSpace < 15) return null;
+  const shortened = cut.slice(0, lastSpace).trim();
+  if (shortened.length < 15) return null;
+  if (!isBengaliOnlyText(shortened)) return null;
+  if (CLICKBAIT_PATTERNS.some((re) => re.test(shortened))) return null;
+  return shortened;
+}
+
+/** The lesson part of the push body (without the CTA): the first
+ *  complete sentence of the first lesson (complete = ends in
+ *  ।/?/!, Bengali-only, no clickbait), else the fixed topic
+ *  template. The lesson is capped so it can still fit with the
+ *  SHORTEST CTA (90 chars); a longer sentence is shortened at the
+ *  last space within the cap (never mid-word). Returns null when
+ *  even the fixed topic template cannot fit with the shortest CTA
+ *  (the row is held). */
+export function buildPushLesson(topicText: string, lessonsBn: string[] | null): string | null {
+  const shortestCta = Math.min(...PUSH_CTA_POOL.map((c) => c.length));
+  const cap = 120 - shortestCta - 1; // 90
   const lessons = Array.isArray(lessonsBn) ? lessonsBn.filter((l) => typeof l === "string" && l.trim().length > 0) : [];
   if (lessons.length > 0) {
     const first = (lessons[0] as string).trim();
@@ -1854,19 +1958,60 @@ export function buildPushBody(topicText: string, lessonsBn: string[] | null): st
     if (m) {
       const sentence = m[0].trim();
       if (
-        sentence.length <= 110 &&
+        sentence.length <= cap &&
         isBengaliOnlyText(sentence) &&
         !CLICKBAIT_PATTERNS.some((re) => re.test(sentence))
       ) {
         return sentence;
       }
+      // Too long for even the shortest CTA: shorten at the last
+      // space within the cap (never mid-word); fall through to the
+      // topic template when there is no clean cut.
+      if (sentence.length > cap) {
+        const shortened = shortenPushLesson(sentence, cap);
+        if (shortened !== null) return shortened;
+      }
     }
   }
   const fallback = `${topicText} সম্পর্কে রাসুলুল্লাহ ﷺ-এর শিক্ষা জানুন।`;
-  if (fallback.length > 120) return null;
+  if (fallback.length > cap) return null;
   if (!isBengaliOnlyText(fallback)) return null;
   if (CLICKBAIT_PATTERNS.some((re) => re.test(fallback))) return null;
   return fallback;
+}
+
+/** Append the variant-matched CTA to a lesson part: body =
+ *  lesson + " " + CTA. Total must be ≤120 chars. If the lesson
+ *  does not fit with this variant's CTA, it is shortened at the
+ *  last space (never mid-word); if it still cannot fit, returns
+ *  null — the CTA is never dropped silently, the row is held. */
+export function appendPushCta(lesson: string, variant: PushTitleVariant, kolkataDate?: string): string | null {
+  const cta = pushCtaForVariant(variant, kolkataDate);
+  const budget = 120 - cta.length - 1;
+  const trimmed = lesson.trim();
+  if (!trimmed) return null;
+  if (trimmed.length <= budget) return `${trimmed} ${cta}`;
+  const shortened = shortenPushLesson(trimmed, budget);
+  if (shortened === null) return null;
+  return `${shortened} ${cta}`;
+}
+
+/** Build the push body: lesson + variant-matched CTA. The first
+ *  complete sentence of the first lesson (else the fixed topic
+ *  template), plus the CTA that pairs with the title variant.
+ *  Total ≤120 chars, Bengali-only, ends with ।/?/!. Returns null
+ *  when the body cannot be built with a CTA (the row is held) —
+ *  there is no fallback to a CTA-less body and no fallback to the
+ *  old fixed template. */
+export function buildPushBody(
+  topicText: string,
+  lessonsBn: string[] | null,
+  variant: PushTitleVariant,
+  kolkataDate?: string,
+): string | null {
+  const lesson = buildPushLesson(topicText, lessonsBn);
+  if (lesson === null) return null;
+  return appendPushCta(lesson, variant, kolkataDate);
 }
 
 export type PushTitleVariant = "a" | "b" | "c";
@@ -2173,15 +2318,22 @@ export async function generatePushTitleBody(opts: {
   bengali: string | null;
   recentTitles: string[];
   previousTitleVariant: PushTitleVariant | null;
+  kolkataDate?: string;
 }): Promise<PushTitleResult | null> {
   const topic = topicById(opts.topicId) ?? topicById(DEFAULT_TOPIC_ID);
   const topicText = ((opts.topicBn ?? "").trim().replace(/\s+/g, " ")) || topic.labelBn;
   if (!topicText) return null;
   const keywords = pushTopicKeywords(topicText, topic.id);
-  // The body is deterministic and needed either way — build it
-  // first so a body that cannot be built never spends an AI call.
-  const body = buildPushBody(topicText, opts.lessonsBn);
-  if (body === null) return null;
+  // The lesson part is deterministic and needed either way — build
+  // it first so a lesson that cannot be built never spends an AI
+  // call. The CTA is appended AFTER the title variant is known
+  // (the CTA matches the variant), so the final body is assembled
+  // at each return site via bodyFor — a body that cannot fit its
+  // variant's CTA holds the row, it is never sent CTA-less.
+  const lesson = buildPushLesson(topicText, opts.lessonsBn);
+  if (lesson === null) return null;
+  const bodyFor = (variant: PushTitleVariant): string | null =>
+    appendPushCta(lesson, variant, opts.kolkataDate);
   const selOpts = { recentTitles: opts.recentTitles, previousTitleVariant: opts.previousTitleVariant, topicKeywords: keywords };
   // AI-first.
   const ai = await generateAiTitleVariants({ topicText, lessonsBn: opts.lessonsBn, bengali: opts.bengali });
@@ -2193,6 +2345,8 @@ export async function generatePushTitleBody(opts: {
     ];
     const { best, scored } = selectPushTitle(aiCandidates, selOpts);
     if (best !== null) {
+      const body = bodyFor(best.variant);
+      if (body === null) return null;
       return {
         title: best.title,
         body,
@@ -2208,6 +2362,8 @@ export async function generatePushTitleBody(opts: {
     // failed QC).
     const det = selectPushTitle(buildDeterministicTitleCandidates(topicText), selOpts);
     if (det.best !== null) {
+      const body = bodyFor(det.best.variant);
+      if (body === null) return null;
       return {
         title: det.best.title,
         body,
@@ -2223,6 +2379,8 @@ export async function generatePushTitleBody(opts: {
   // The AI was unavailable — deterministic fallback.
   const det = selectPushTitle(buildDeterministicTitleCandidates(topicText), selOpts);
   if (det.best === null) return null;
+  const body = bodyFor(det.best.variant);
+  if (body === null) return null;
   return {
     title: det.best.title,
     body,
@@ -2486,6 +2644,7 @@ async function planDay(svc: Svc, kolkataDate: string) {
         bengali: hadith.bengali ?? null,
         recentTitles,
         previousTitleVariant,
+        kolkataDate,
       })
     : null;
   const push = hadith && pushTitle
@@ -3154,6 +3313,10 @@ export function validateStoredPushForResume(
   if (title.includes("  ") || body.includes("  ")) return "stored push title/body contains double spaces";
   if (!/[।?!]\s*$/.test(body)) return "stored push body does not end in a complete sentence (।/?/!)";
   if (body.length > 120) return `stored push body is ${body.length} chars (max 120)`;
+  // CTA (2026-12-07): the body must end with one of the rotating
+  // CTA pool lines. A stored push without a CTA is invalid — the
+  // resume path regenerates it instead of adopting it.
+  if (!pushBodyHasCta(body)) return "stored push body does not end with a CTA from the rotating pool";
   const primaryTopic = typeof push.primary_topic === "string" ? push.primary_topic : "";
   if (!TOPICS.some((t) => t.id === primaryTopic)) return "stored push primary_topic is missing or not a known topic";
   // Topic-match: the title must contain a keyword from the hadith's
@@ -3171,8 +3334,10 @@ export function validateStoredPushForResume(
     return `stored push deep_link ${JSON.stringify(deepLink)} is not the hadith's detail page ${canonicalLink}`;
   }
   // Clickbait blocklist (V4): fails even when the phrase is in the source.
+  // The trailing owner-approved CTA is stripped first — the check
+  // applies to the lesson/title, not the CTA.
   for (const where of ["title", "body"] as const) {
-    const text = where === "title" ? title : body;
+    const text = where === "title" ? title : stripPushCta(body);
     for (const re of CLICKBAIT_PATTERNS) {
       if (re.test(text)) return `stored push ${where}: clickbait pattern hit "${re.source}"`;
     }
@@ -4534,7 +4699,12 @@ export function gateEvalFabricatedClaimsDetection(input: GateInputShape): GateVa
   const texts: Array<{ where: string; text: string }> = input.cards.map((c) => ({ where: `card ${c.recordRef}`, text: c.bengali }));
   if (input.push) {
     texts.push({ where: "push title", text: input.push.title });
-    texts.push({ where: "push body", text: input.push.body });
+    // CTA (2026-12-07): the body ends with a fixed, owner-approved
+    // CTA line. The CTA is not generated content, so it is stripped
+    // before the claim/clickbait checks — the checks apply to the
+    // lesson/title, not to the owner's CTA (which contains
+    // "ক্লিক করুন" / "এখনই পড়ুন" by his own wording).
+    texts.push({ where: "push body", text: stripPushCta(input.push.body) });
   }
   // Push Notification Engine (Phase B): the clickbait blocklist
   // (promise / urgency / curiosity-bait phrasing) fails even when
@@ -4542,7 +4712,7 @@ export function gateEvalFabricatedClaimsDetection(input: GateInputShape): GateVa
   // a reward or bait a click, whatever the source says.
   if (input.push) {
     for (const where of ["push title", "push body"] as const) {
-      const text = where === "push title" ? input.push.title : input.push.body;
+      const text = where === "push title" ? input.push.title : stripPushCta(input.push.body);
       if (!text) continue;
       for (const re of CLICKBAIT_PATTERNS) {
         if (re.test(text)) {
@@ -4667,6 +4837,12 @@ export function gateEvalBengaliReadabilityImageQuality(input: GateInputShape): G
   }
   if (body.length > 120) {
     return gateFail(id, `push body is ${body.length} chars (max 120)`);
+  }
+  // 3b. CTA (2026-12-07): the body must end with one of the
+  // rotating CTA pool lines. A body without a CTA fails closed —
+  // the CTA must never be dropped silently.
+  if (!pushBodyHasCta(body)) {
+    return gateFail(id, "push body does not end with a CTA from the rotating pool");
   }
   // 4. Stored primary topic (D4): the push must carry the topic it
   // was generated from. A row planned before the engine carries
