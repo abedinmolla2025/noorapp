@@ -2489,7 +2489,7 @@ async function planDay(svc: Svc, kolkataDate: string) {
     // Push Notification Engine (Phase B): `kolkata_date` + `push`
     // feed the title-history check (V7: 14-day repeat + same
     // structure as the previous day).
-    .select("kolkata_date, hadith_ref, cards, hadith_cycle, card_cycle, status, push")
+    .select("kolkata_date, hadith_ref, cards, hadith_cycle, card_cycle, status, push, superseded_hadith_refs")
     .eq("status", "published")
     .order("kolkata_date", { ascending: false })
     .limit(500);
@@ -2500,6 +2500,7 @@ async function planDay(svc: Svc, kolkataDate: string) {
     hadith_cycle: number;
     card_cycle: number;
     push: Record<string, unknown> | null;
+    superseded_hadith_refs?: unknown;
   }>;
   // Push Notification Engine (Phase B): the last 14 days' titles +
   // the previous title's variant, for the generator's uniqueness
@@ -2511,6 +2512,29 @@ async function planDay(svc: Svc, kolkataDate: string) {
   const hadithUsed = new Set(
     rows.filter((r) => r.hadith_cycle === hadithCycle).map((r) => r.hadith_ref).filter(Boolean) as string[],
   );
+  // Superseded hadiths (2026-12-08, Bug 1): refs a date-row once
+  // published and pushed, later replaced by a same-day replacement.
+  // The repair overwrote the row's hadith_ref, so hadithUsed (cycle)
+  // no longer contains them — without this, a replaced hadith is
+  // re-picked the next day (Bukhari 6530, 2026-12-07 -> 2026-12-08).
+  // Excluded for 14 days, matching the push-title history window
+  // (V7). The list is populated by ensurePlannedRow's repair (see
+  // superseded_hadith_refs); rows repaired before the migration carry
+  // an empty list and are unaffected.
+  const SUPERSEDED_EXCLUSION_DAYS = 14;
+  const supersededCutoff = new Date(`${kolkataDate}T00:00:00Z`);
+  supersededCutoff.setUTCDate(supersededCutoff.getUTCDate() - SUPERSEDED_EXCLUSION_DAYS);
+  const supersededCutoffKey = supersededCutoff.toISOString().slice(0, 10);
+  const supersededRefs = new Set<string>();
+  for (const r of rows) {
+    if (typeof r.kolkata_date !== "string" || r.kolkata_date < supersededCutoffKey || r.kolkata_date > kolkataDate) continue;
+    const list = r.superseded_hadith_refs;
+    if (Array.isArray(list)) {
+      for (const ref of list) {
+        if (typeof ref === "string" && ref) supersededRefs.add(ref);
+      }
+    }
+  }
   const cardUsed = new Set(
     rows
       .filter((r) => r.card_cycle === cardCycle)
@@ -2562,6 +2586,8 @@ async function planDay(svc: Svc, kolkataDate: string) {
       approvedHadithSkipped = "approved hadith not in the eligible pool";
     } else if (hadithUsed.has(approvedRef)) {
       approvedHadithSkipped = "approved hadith already used this cycle";
+    } else if (supersededRefs.has(approvedRef)) {
+      approvedHadithSkipped = "approved hadith was published and replaced in the last 14 days";
     } else {
       hadith = eligibleH.find((h) => `hadith:${h.id}` === approvedRef) ?? null;
       if (hadith) hadithSource = "approved";
@@ -2569,7 +2595,12 @@ async function planDay(svc: Svc, kolkataDate: string) {
   }
   if (!hadith && eligibleH.length) {
     const ordered = seededShuffle(eligibleH, hashString(eligibleH.map((h) => `hadith:${h.id}`).join("|")));
-    hadith = ordered.find((h) => !hadithUsed.has(`hadith:${h.id}`)) ?? ordered[0] ?? null;
+    // Prefer a hadith neither used this cycle nor superseded in the
+    // last 14 days; fall back to merely-unused (a superseded ref is
+    // better than wrapping the cycle), then to the cycle head.
+    hadith = ordered.find((h) => !hadithUsed.has(`hadith:${h.id}`) && !supersededRefs.has(`hadith:${h.id}`))
+      ?? ordered.find((h) => !hadithUsed.has(`hadith:${h.id}`))
+      ?? ordered[0] ?? null;
     if (hadith && hadithUsed.has(`hadith:${hadith.id}`)) nextHadithCycle = hadithCycle + 1;
   }
   const hadithSourceLine = hadith
@@ -3380,19 +3411,42 @@ async function ensurePlannedRow(
     // before that migration is applied (see the Phase 9 doc).
     recommendation_id: plan.recommendationId,
   };
-  const repairToPlan = async (id: string, mode: "failed" | "corrupt" | "stale-push"): Promise<boolean> => {
+  const repairToPlan = async (
+    id: string,
+    mode: "failed" | "corrupt" | "stale-push",
+    row: { hadith_ref?: string | null; published_at?: string | null; superseded_hadith_refs?: unknown } | null,
+  ): Promise<boolean> => {
+    // Superseded-hadith preservation (2026-12-08, Bug 1): a repair
+    // overwrites the row's hadith_ref. When the row being repaired was
+    // previously PUBLISHED (published_at set — e.g. a same-day
+    // replacement flipped it to 'failed' first) and its hadith differs
+    // from the fresh plan's, record the old ref in
+    // superseded_hadith_refs (deduped) so the 14-day exclusion in
+    // planDay / recommend / gate V7 still sees it. Without this the
+    // replaced hadith vanishes from every "already published" check
+    // and is re-picked the next day (Bukhari 6530, 2026-12-07 ->
+    // 2026-12-08). A row never published (published_at null) has
+    // nothing to preserve. The patch rides the same conditional
+    // update, so a lost race preserves nothing and harms nothing.
+    const patch: Record<string, unknown> = { ...freshPlan };
+    if (row?.published_at != null && typeof row.hadith_ref === "string" && row.hadith_ref && row.hadith_ref !== freshPlan.hadith_ref) {
+      const prev = Array.isArray(row.superseded_hadith_refs)
+        ? (row.superseded_hadith_refs as unknown[]).filter((r): r is string => typeof r === "string" && r.length > 0)
+        : [];
+      patch.superseded_hadith_refs = [...new Set([...prev, row.hadith_ref])];
+    }
     const { data: updated } = mode === "failed"
-      ? await svc.from("daily_content_publications").update(freshPlan as never).eq("id", id).eq("status", "failed").select("id")
+      ? await svc.from("daily_content_publications").update(patch as never).eq("id", id).eq("status", "failed").select("id")
       : mode === "stale-push"
         // Phase C fix: the stored push fails the current gate — overwrite
         // it with the freshly generated push. Conditioned on status
         // "planned" (H3): a concurrent run's published row is never
         // clobbered, and a zero-row repair means another run won.
-        ? await svc.from("daily_content_publications").update(freshPlan as never).eq("id", id).eq("status", "planned").select("id")
-        : await svc.from("daily_content_publications").update(freshPlan as never).eq("id", id).eq("status", "planned").is("push", null).select("id");
+        ? await svc.from("daily_content_publications").update(patch as never).eq("id", id).eq("status", "planned").select("id")
+        : await svc.from("daily_content_publications").update(patch as never).eq("id", id).eq("status", "planned").is("push", null).select("id");
     return ((updated as unknown[] | null)?.length ?? 0) > 0;
   };
-  const resolveRow = async (row: { id: string; status: string; push: unknown } | null): Promise<PlannedRowResolution> => {
+  const resolveRow = async (row: { id: string; status: string; push: unknown; hadith_ref?: string | null; published_at?: string | null; superseded_hadith_refs?: unknown } | null): Promise<PlannedRowResolution> => {
     if (!row) return { kind: "conflict", error: "Publication repair conflict." };
     if (row.status === "published") return { kind: "deduped" };
     if (row.status === "planned" && row.push) {
@@ -3406,17 +3460,17 @@ async function ensurePlannedRow(
       if (staleReason === null) {
         return { kind: "ready", publicationId: row.id, pushForSend: row.push as PushPayload };
       }
-      const repairedStale = await repairToPlan(row.id, "stale-push");
+      const repairedStale = await repairToPlan(row.id, "stale-push", row);
       if (repairedStale) return { kind: "ready", publicationId: row.id, pushForSend: plan.push as PushPayload };
       // The repair did not take (a concurrent run won the race) —
       // fall through to the re-read below instead of adopting a push
       // the gate will hold.
     }
-    const repaired = await repairToPlan(row.id, row.status === "failed" ? "failed" : "corrupt");
+    const repaired = await repairToPlan(row.id, row.status === "failed" ? "failed" : "corrupt", row);
     if (repaired) return { kind: "ready", publicationId: row.id, pushForSend: plan.push as PushPayload };
     const { data: fresh } = await svc.from("daily_content_publications")
-      .select("id, status, push").eq("id", row.id).maybeSingle();
-    const f = fresh as { id: string; status: string; push: unknown } | null;
+      .select("id, status, push, hadith_ref, published_at, superseded_hadith_refs").eq("id", row.id).maybeSingle();
+    const f = fresh as { id: string; status: string; push: unknown; hadith_ref?: string | null; published_at?: string | null; superseded_hadith_refs?: unknown } | null;
     if (f?.status === "published") return { kind: "deduped" };
     if (f?.status === "planned" && f.push) {
       // Same re-validation as the first resume check: never adopt a
@@ -3429,11 +3483,11 @@ async function ensurePlannedRow(
     return { kind: "conflict", error: "Publication repair conflict." };
   };
   const { data: todayRow } = await svc.from("daily_content_publications")
-    .select("id, status, push")
+    .select("id, status, push, hadith_ref, published_at, superseded_hadith_refs")
     .eq("kolkata_date", kolkataDate)
     .maybeSingle();
   if (todayRow) {
-    return await resolveRow(todayRow as { id: string; status: string; push: unknown });
+    return await resolveRow(todayRow as { id: string; status: string; push: unknown; hadith_ref?: string | null; published_at?: string | null; superseded_hadith_refs?: unknown });
   }
   const { data: pub } = await svc
     .from("daily_content_publications")
@@ -4471,6 +4525,10 @@ export type GateHistoryRowShape = {
   // Push Notification Engine (Phase B): the stored push (title) feeds
   // the V7 14-day title-history check.
   push?: Record<string, unknown> | null;
+  // Superseded hadiths (2026-12-08, Bug 1): refs this date-row once
+  // published and pushed, later replaced by a same-day replacement.
+  // Optional: rows repaired before the migration carry no list.
+  superseded_hadith_refs?: unknown;
 };
 
 export type GateInputShape = {
@@ -4910,6 +4968,24 @@ export function gateEvalDuplicatePrevention(input: GateInputShape): GateValidati
       return gateFail(id, `hadith ${input.hadithRef} already published in hadith_cycle ${hadithCycle} (${r.kolkata_date})`);
     }
   }
+  // Superseded hadiths (2026-12-08, Bug 1): a hadith this date-row once
+  // published and pushed, later replaced by a same-day replacement,
+  // must not be re-published within 14 days — the row's hadith_ref was
+  // overwritten by the repair, so the cycle check above cannot see it
+  // (Bukhari 6530, 2026-12-07 -> 2026-12-08). Backstop for planDay's
+  // exclusion: if the planner ever selects one, the gate HOLDs the row.
+  if (input.hadithRef) {
+    const dayMs = 86_400_000;
+    const todayMs = Date.parse(`${input.kolkataDate}T00:00:00Z`);
+    for (const r of history) {
+      if (!Array.isArray(r.superseded_hadith_refs)) continue;
+      if (!(r.superseded_hadith_refs as unknown[]).includes(input.hadithRef)) continue;
+      const gap = Math.round((todayMs - Date.parse(`${r.kolkata_date}T00:00:00Z`)) / dayMs);
+      if (gap >= 0 && gap <= 14) {
+        return gateFail(id, `hadith ${input.hadithRef} was published and replaced on ${r.kolkata_date} (${gap} day(s) ago) — inside the 14-day superseded window; BLOCKED`);
+      }
+    }
+  }
   const refs = new Set(input.cards.map((c) => c.recordRef));
   for (const r of history) {
     if ((r.card_cycle ?? 1) !== cardCycle) continue;
@@ -5265,7 +5341,9 @@ async function runPublishGate(
   const { data: pubs } = await svc.from("daily_content_publications")
     // Push Notification Engine (Phase B): `push` feeds the V7
     // 14-day title-history check (exact repeat + same structure).
-    .select("kolkata_date, hadith_ref, cards, poster_scene_id, hadith_cycle, card_cycle, push")
+    // Superseded hadiths (2026-12-08, Bug 1): `superseded_hadith_refs`
+    // feeds the V7 superseded-window check in gateEvalDuplicatePrevention.
+    .select("kolkata_date, hadith_ref, cards, poster_scene_id, hadith_cycle, card_cycle, push, superseded_hadith_refs")
     .eq("status", "published")
     .order("kolkata_date", { ascending: false })
     .limit(500);

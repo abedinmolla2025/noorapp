@@ -553,13 +553,24 @@ Deno.serve(async (req) => {
     const cutoffKey = cutoff.toISOString().slice(0, 10);
     const { data: pubs } = await svc
       .from("daily_content_publications")
-      .select("hadith_ref, cards, kolkata_date")
+      .select("hadith_ref, cards, kolkata_date, superseded_hadith_refs")
       .eq("status", "published")
       .order("kolkata_date", { ascending: false })
       .limit(HISTORY_LIMIT);
     for (const pub of ((pubs ?? []) as Array<Record<string, unknown>>)) {
       if (typeof pub.kolkata_date !== "string" || (pub.kolkata_date as string) < cutoffKey) continue;
       if (typeof pub.hadith_ref === "string" && pub.hadith_ref) recentRefs.add(pub.hadith_ref);
+      // Superseded hadiths (2026-12-08, Bug 1): refs a date-row once
+      // published and pushed, later replaced by a same-day replacement.
+      // The repair overwrote the row's hadith_ref, so the published
+      // check above cannot see them (Bukhari 6530, 2026-12-07 ->
+      // 2026-12-08). They stay excluded for the same HISTORY_DAYS
+      // window (30 days, which covers the 14-day minimum).
+      if (Array.isArray(pub.superseded_hadith_refs)) {
+        for (const ref of pub.superseded_hadith_refs as unknown[]) {
+          if (typeof ref === "string" && ref) recentRefs.add(ref);
+        }
+      }
       const cards = pub.cards as Array<{ recordRef?: string }> | null;
       if (Array.isArray(cards)) {
         for (const card of cards) {

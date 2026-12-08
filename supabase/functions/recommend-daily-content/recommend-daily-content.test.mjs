@@ -506,6 +506,24 @@ t("recent publication drops the ref; 31-day-old publication does not", async () 
   eq(r.body.dropped[0].reason.includes("last 30 days"), true, "drop reason");
 });
 
+// 15b: superseded hadith drops (Bug 1, 2026-12-08). A date-row that once
+// published hadith 534 and was then replaced by 535 (repair-in-place)
+// must still exclude 534: the row's hadith_ref was overwritten, so only
+// superseded_hadith_refs records it (Bukhari 6530, 2026-12-07 -> 2026-12-08).
+t("superseded hadith drops the ref; the replacing hadith is kept", async () => {
+  const tables = defaultTables();
+  tables.daily_content_publications = [
+    { hadith_ref: "hadith:bukhari-9-535", cards: [], kolkata_date: "2026-11-06", status: "published", superseded_hadith_refs: ["hadith:bukhari-9-534"] },
+  ];
+  setup({ tables });
+  const r = await callEdge(recommendBody());
+  eq(r.body.recommendations.length, 1, "kept");
+  eq(r.body.recommendations[0].ref, "content:dua-when-it-rains", "kept ref");
+  eq(r.body.dropped.length, 1, "dropped");
+  eq(r.body.dropped[0].ref, "hadith:bukhari-9-534", "dropped ref");
+  eq(r.body.dropped[0].reason.includes("last 30 days"), true, "drop reason");
+});
+
 // 16: ineligible hadith id is never a candidate
 t("ineligible hadith id (empty Arabic) -> not a candidate", async () => {
   setup();

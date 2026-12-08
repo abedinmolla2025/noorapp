@@ -772,6 +772,41 @@ await t("V7: same variant as yesterday fails", async () => {
   assert.ok(r.detail.includes("same variant"));
 });
 
+// Bug 1 (2026-12-08): a hadith a date-row once published and pushed,
+// later replaced by a same-day replacement, must not be re-published
+// within 14 days. The row's hadith_ref was overwritten by the repair,
+// so the cycle check above cannot see it (Bukhari 6530, 2026-12-07
+// -> 2026-12-08). This is the gate backstop for planDay's exclusion.
+await t("V7: a hadith superseded yesterday fails", async () => {
+  const input = gateBase({
+    title: "কুরআন সম্পর্কে রাসুলুল্লাহ ﷺ কী বলেছেন?",
+    body: "কুরআন সম্পর্কে রাসুলুল্লাহ ﷺ-এর শিক্ষা জানুন। জানতে হলে এখনই হাদিসটি পড়ুন।",
+    deep_link: "/hadith/h/bukhari-6530",
+    primary_topic: "quran",
+  });
+  input.kolkataDate = "2026-12-08";
+  input.hadithRef = "hadith:bukhari-81-6530";
+  input.history = [{ kolkata_date: "2026-12-07", hadith_ref: "hadith:bukhari-74-5624", cards: [], poster_scene_id: null, hadith_cycle: 1, card_cycle: 1, push: { title: "অন্য শিরোনাম" }, superseded_hadith_refs: ["hadith:bukhari-81-6530"] }];
+  const r = gateEvalDuplicatePrevention(input);
+  assert.equal(r.pass, false);
+  assert.ok(r.detail.includes("superseded"), `expected a superseded reason, got ${r.detail}`);
+  assert.ok(r.detail.includes("2026-12-07"));
+});
+
+await t("V7: a hadith superseded 15 days ago passes", async () => {
+  const input = gateBase({
+    title: "কুরআন সম্পর্কে রাসুলুল্লাহ ﷺ কী বলেছেন?",
+    body: "কুরআন সম্পর্কে রাসুলুল্লাহ ﷺ-এর শিক্ষা জানুন। জানতে হলে এখনই হাদিসটি পড়ুন।",
+    deep_link: "/hadith/h/bukhari-6530",
+    primary_topic: "quran",
+  });
+  input.kolkataDate = "2026-12-08";
+  input.hadithRef = "hadith:bukhari-81-6530";
+  input.history = [{ kolkata_date: "2026-11-23", hadith_ref: "hadith:bukhari-74-5624", cards: [], poster_scene_id: null, hadith_cycle: 1, card_cycle: 1, push: { title: "অন্য শিরোনাম" }, superseded_hadith_refs: ["hadith:bukhari-81-6530"] }];
+  const r = gateEvalDuplicatePrevention(input);
+  assert.equal(r.pass, true, `expected pass, got ${r.detail}`);
+});
+
 // ---- resume-path re-validation (Phase C fix, 2026-12-07) ----
 // A stored push is adopted on the "resume a crashed run" path ONLY
 // if it still passes the current gate's push-text rules; otherwise
