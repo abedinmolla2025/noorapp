@@ -22,14 +22,15 @@
 //   are excluded.
 // - `fs` reads become `env.ASSETS` fetches of the deployed `/data/*.json`
 //   files; `process.env` becomes `context.env`.
-// - ORIGIN is the request origin (dynamic): the preview sitemap lists
-//   preview-host URLs, production lists noorapp.in URLs (M-12).
+// - URLs use the shared production apex origin, independent of request host.
 // - The Supabase key is the public publishable key read from env
 //   (SUPABASE_ANON_KEY / VITE_SUPABASE_PUBLISHABLE_KEY /
 //   VITE_SUPABASE_ANON_KEY). It is public client config by design (it
 //   ships in the JS bundle); it is never hardcoded here. If no key is
 //   bound, DB-backed families degrade to empty, exactly as the Vercel
 //   version degraded on a missing env var.
+
+import { SITE_ORIGIN } from "../src/lib/site-origin.ts";
 
 // ─── Slug helpers (inlined from src/lib/babyNameSlug.js and
 // src/lib/allahNameSlug.js — canonical implementations; copied verbatim
@@ -384,7 +385,7 @@ export async function onRequest(context) {
   if (request.method !== "GET" && request.method !== "HEAD") {
     return new Response("Method Not Allowed", { status: 405, headers: { Allow: "GET, HEAD" } });
   }
-  const ORIGIN = new URL(request.url).origin;
+  const ORIGIN = SITE_ORIGIN;
 
   const routes = [...BASE_ROUTES];
 
