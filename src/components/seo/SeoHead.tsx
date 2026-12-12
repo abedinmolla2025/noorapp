@@ -7,6 +7,7 @@ import { getPageSeoDefaults } from "@/lib/seoDefaults";
 import { supabase } from "@/integrations/supabase/client";
 import { useQuery } from "@tanstack/react-query";
 import ogStoriesDefault from "@/assets/stories/og-stories-default.jpg";
+import { SITE_ORIGIN } from "@/lib/site-origin";
 
 const BRAND_SUFFIX = " | Noor";
 const TITLE_MAX = 60;
@@ -330,7 +331,6 @@ export function SeoHead() {
     pathname,
   );
 
-  const SITE_ORIGIN = "https://noorapp.in";
   // Canonical consolidation: /names → /baby-names, plus deep-URL targets
   // that mirror api/prerender.js so the SPA canonical agrees with the
   // bot-served prerender canonical:
