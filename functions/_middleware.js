@@ -651,8 +651,8 @@ async function resolveRoute(env, request, origin, routePath, redirectOrigin = or
       description: "Read Quran with Bengali translation, Sahih al-Bukhari Hadith, daily Duas, accurate prayer times and Qibla direction — all free on Noor.",
       canonical: `${origin}/`,
       ogImage,
-      body: `<main class="mx-auto max-w-5xl px-4 py-10">
-        <h1 class="text-4xl font-bold font-bangla-serif">Noor Islamic App — Quran, Hadith, Dua &amp; Prayer Times</h1>
+      body: `<main class="mx-auto max-w-5xl px-4 py-10" data-noor-home-fallback="true">
+        <h1 class="text-4xl font-bold">Noor Islamic App — Quran, Hadith, Dua &amp; Prayer Times</h1>
         <p class="mt-4 text-lg text-muted-foreground">Read Quran with Bengali translation, Sahih al-Bukhari Hadith, daily Duas, accurate prayer times and Qibla direction — all free on Noor.</p>
         <nav class="mt-6 flex flex-wrap gap-4" aria-label="Main">
           <a class="underline" href="/quran">Quran Reader</a>
