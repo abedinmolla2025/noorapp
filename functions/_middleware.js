@@ -514,6 +514,21 @@ const getOgType = (canonical) => {
 // Inject route meta + compact body into the SPA shell (from
 // api/prerender.js inject()). Strips the shell's generic tags first so
 // exactly one title/canonical/OG set is present.
+const PRERENDER_CRITICAL_STYLES = '<link rel="stylesheet" href="/noor-critical.css" media="print" onload="this.media=\'all\'" />';
+
+function markNoorPrerenderFallback(body) {
+  return body.replace(/<(main|div)\b[^>]*>/i, (openingTag) => {
+    const marker = /\bdata-noor-prerender-fallback\b/i;
+    if (marker.test(openingTag)) {
+      return openingTag.replace(
+        /\bdata-noor-prerender-fallback(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+))?/i,
+        'data-noor-prerender-fallback="true"',
+      );
+    }
+    return openingTag.replace(/\/?>$/, (ending) => ` data-noor-prerender-fallback="true"${ending}`);
+  });
+}
+
 function inject(html, { title, description, canonical, ogImage, body, extraStructuredData = "", robots = "index,follow", htmlLang = "en", hreflangTags = "", origin }) {
   let cleanHtml = html
     .replace(/<title[^>]*>[\s\S]*?<\/title>/gi, "")
@@ -521,7 +536,11 @@ function inject(html, { title, description, canonical, ogImage, body, extraStruc
     .replace(/<link\s+rel=["']canonical["'][^>]*>/gi, "")
     .replace(/<link\s+rel=["']alternate["']\s+hreflang=[^>]*>/gi, "");
   cleanHtml = cleanHtml.replace(/<html(\s+[^>]*)?>/i, `<html lang="${htmlLang}">`);
+  const criticalStylesTag = /<link\b(?=[^>]*\brel=["']stylesheet["'])(?=[^>]*\bhref=["']\/noor-critical\.css(?:[?#][^"']*)?["'])[^>]*>/i.test(cleanHtml)
+    ? []
+    : [PRERENDER_CRITICAL_STYLES];
   const newTags = [
+    ...criticalStylesTag,
     structuredData(description, origin),
     extraStructuredData,
     ...(hreflangTags ? [hreflangTags] : []),
@@ -543,7 +562,8 @@ function inject(html, { title, description, canonical, ogImage, body, extraStruc
     `<meta name="twitter:card" content="summary_large_image" data-rh="true" />`,
   ];
   cleanHtml = cleanHtml.replace("<head>", `<head>\n    ${newTags.join("\n    ")}`);
-  let finalHtml = cleanHtml.replace(/<div\s+id=["']root["'][^>]*>[\s\S]*?<\/div>/i, `<div id="root">${body}</div>`);
+  const fallbackBody = markNoorPrerenderFallback(body);
+  let finalHtml = cleanHtml.replace(/<div\s+id=["']root["'][^>]*>[\s\S]*?<\/div>/i, `<div id="root">${fallbackBody}</div>`);
   const cleaned = finalHtml.trim();
   if (cleaned.toLowerCase().startsWith("<!doctype")) return cleaned;
   return "<!DOCTYPE html>\n" + cleaned;

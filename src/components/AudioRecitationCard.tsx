@@ -6,7 +6,7 @@ const AudioRecitationCard = () => {
   const navigate = useNavigate();
 
   return (
-    <div 
+    <div data-noor-audio-card
       onClick={() => navigate("/quran")}
       className="relative overflow-hidden rounded-2xl shadow-xl cursor-pointer group"
     >
@@ -27,7 +27,7 @@ const AudioRecitationCard = () => {
       <div className="absolute inset-0 rounded-2xl border border-white/10 group-hover:border-primary/30 transition-colors duration-300" />
 
       {/* Content */}
-      <div className="relative z-10 px-3 py-3 md:px-4 md:py-3">
+      <div data-noor-audio-content className="relative z-10 px-3 py-3 md:px-4 md:py-3">
         <div className="flex items-center justify-between gap-3">
           <div className="flex items-center gap-3">
             {/* Icon */}

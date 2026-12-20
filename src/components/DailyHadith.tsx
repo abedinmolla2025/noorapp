@@ -396,7 +396,7 @@ const DailyHadith = ({ published, status, rotationReason, contextLabel }: DailyH
                 transition={{ delay: index * 0.05 }}
                 whileTap={{ scale: 0.95 }}
                 onClick={() => setSelectedLang(lang.key)}
-                className={`px-3.5 md:px-4 py-2 md:py-2.5 rounded-xl text-sm font-semibold transition-all duration-300 ${
+                className={`px-3.5 md:px-4 py-2 md:py-2.5 rounded-xl text-sm font-semibold transition-colors duration-300 ${
                   selectedLang === lang.key
                     ? "bg-gradient-to-r from-amber-400 to-amber-500 text-emerald-900 shadow-lg shadow-amber-400/25"
                     : "bg-white/10 text-white hover:bg-white/15 border border-white/10 hover:border-white/20"
@@ -425,7 +425,7 @@ const DailyHadith = ({ published, status, rotationReason, contextLabel }: DailyH
             whileHover={{ scale: 1.02, x: 3 }}
             whileTap={{ scale: 0.98 }}
             onClick={() => navigate(readMoreLink)}
-            className="flex items-center justify-center gap-2 px-5 py-2.5 md:py-3 bg-gradient-to-r from-amber-400/15 to-amber-500/10 border border-amber-400/30 hover:border-amber-400/50 text-white font-semibold rounded-xl transition-all group"
+            className="flex items-center justify-center gap-2 px-5 py-2.5 md:py-3 bg-gradient-to-r from-amber-400/15 to-amber-500/10 border border-amber-400/30 hover:border-amber-400/50 text-white font-semibold rounded-xl transition-colors group"
           >
             <span>আরও পড়ুন</span>
             <ChevronRight size={18} className="text-amber-400 group-hover:translate-x-1 transition-transform" />

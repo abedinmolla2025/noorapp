@@ -319,7 +319,7 @@ const Index = () => {
         await queryClient.refetchQueries({ type: "active" });
       }}
     >
-      <div className="min-h-screen min-h-[100dvh] bg-background pb-20 w-full overflow-x-hidden">
+      <div data-noor-home-shell className="min-h-screen min-h-[100dvh] bg-background pb-20 w-full overflow-x-hidden">
         <Helmet>
           <title>{pageTitle}</title>
           <meta name="description" content={pageDescription} />
@@ -361,7 +361,7 @@ const Index = () => {
       )}
 
       {/* Main Content */}
-      <main className="w-full px-3 py-4" style={{ transform: 'translateZ(0)', WebkitTransform: 'translateZ(0)' }}>
+      <main data-noor-home-main className="w-full px-3 py-4" style={{ transform: 'translateZ(0)', WebkitTransform: 'translateZ(0)' }}>
         <div className="space-y-4">
           {orderedSections.map((s) => (
             <section

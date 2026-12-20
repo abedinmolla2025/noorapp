@@ -1177,6 +1177,21 @@ function quizStructuredData(record, canonical) {
   return `<script type="application/ld+json">${JSON.stringify(data).replace(/</g, "\\u003c")}</script>`;
 }
 
+const PRERENDER_CRITICAL_STYLES = '<link rel="stylesheet" href="/noor-critical.css" media="print" onload="this.media=\'all\'" />';
+
+function markNoorPrerenderFallback(body) {
+  return body.replace(/<(main|div)\b[^>]*>/i, (openingTag) => {
+    const marker = /\bdata-noor-prerender-fallback\b/i;
+    if (marker.test(openingTag)) {
+      return openingTag.replace(
+        /\bdata-noor-prerender-fallback(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+))?/i,
+        'data-noor-prerender-fallback="true"',
+      );
+    }
+    return openingTag.replace(/\/?>$/, (ending) => ` data-noor-prerender-fallback="true"${ending}`);
+  });
+}
+
 function inject(html, { title, description, canonical, ogImage, body, extraStructuredData = "", robots = "index,follow", htmlLang = "en", hreflangTags = "" }) {
   // 1. Remove ALL existing meta/link/title tags that we want to override
   // We use a very broad match to ensure nothing is missed
@@ -1191,7 +1206,11 @@ function inject(html, { title, description, canonical, ogImage, body, extraStruc
   cleanHtml = cleanHtml.replace(/<html(\s+[^>]*)?>/i, `<html lang="${htmlLang}">`);
 
   // 2. Define new tags with explicit values
+  const criticalStylesTag = /<link\b(?=[^>]*\brel=["']stylesheet["'])(?=[^>]*\bhref=["']\/noor-critical\.css(?:[?#][^"']*)?["'])[^>]*>/i.test(cleanHtml)
+    ? []
+    : [PRERENDER_CRITICAL_STYLES];
   const newTags = [
+    ...criticalStylesTag,
     structuredData({ description }),
     extraStructuredData,
     ...(hreflangTags ? [hreflangTags] : []),
@@ -1217,7 +1236,8 @@ function inject(html, { title, description, canonical, ogImage, body, extraStruc
   cleanHtml = cleanHtml.replace("<head>", `<head>\n    ${newTags.join("\n    ")}`);
 
   // 4. Inject body content
-  let finalHtml = cleanHtml.replace(/<div\s+id=["']root["'][^>]*>[\s\S]*?<\/div>/i, `<div id="root">${body}</div>`);
+  const fallbackBody = markNoorPrerenderFallback(body);
+  let finalHtml = cleanHtml.replace(/<div\s+id=["']root["'][^>]*>[\s\S]*?<\/div>/i, `<div id="root">${fallbackBody}</div>`);
   
   // 5. Final cleanup to avoid quirks mode (no whitespace before <!doctype)
   // We ensure the string starts EXACTLY with <!DOCTYPE html>

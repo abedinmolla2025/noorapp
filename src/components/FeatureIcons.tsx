@@ -88,11 +88,12 @@ const FeatureIcons = ({ layout = "scroll", columns }: FeatureIconsProps) => {
   }, [columns, layout]);
 
   return (
-    <div className={containerProps.className} style={{ ...containerProps.style, transform: 'translateZ(0)', WebkitTransform: 'translateZ(0)' }}>
+    <div data-noor-feature-icons className={containerProps.className} style={{ ...containerProps.style, transform: 'translateZ(0)', WebkitTransform: 'translateZ(0)' }}>
       {features.map((feature, index) => (
         <Link
           key={feature.label}
           to={feature.path}
+          data-noor-feature-link
           className={
             layout === "grid"
               ? "flex flex-col items-center gap-1.5"
@@ -105,6 +106,7 @@ const FeatureIcons = ({ layout = "scroll", columns }: FeatureIconsProps) => {
             transition={{ delay: index * 0.05 }}
             whileHover={{ scale: 1.05, y: -2 }}
             whileTap={{ scale: 0.95 }}
+            data-noor-feature-tile
             className={`relative group cursor-pointer w-14 h-14 bg-gradient-to-br ${feature.gradient} backdrop-blur-md rounded-2xl border border-white/20 shadow-[0_8px_20px_-4px_rgba(0,0,0,0.3),0_4px_8px_-2px_rgba(0,0,0,0.2),inset_0_1px_1px_rgba(255,255,255,0.15)] hover:shadow-[0_12px_28px_-4px_rgba(0,0,0,0.4),0_6px_12px_-2px_rgba(0,0,0,0.25)] hover:border-[hsl(45,93%,58%)]/40 transition-all duration-300 flex items-center justify-center overflow-hidden`}
           >
             <div className="absolute inset-0 bg-gradient-to-b from-white/10 to-transparent rounded-2xl pointer-events-none" />

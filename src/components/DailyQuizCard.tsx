@@ -62,7 +62,7 @@ export const DailyQuizCard = ({ cardClassName, cardCss }: Props) => {
         }}
       />
 
-      <div className="relative z-10 p-5 sm:p-6 space-y-4">
+      <div data-noor-daily-quiz-content className="relative z-10 p-5 sm:p-6 space-y-4">
         {/* Status bar pills */}
         <div className="flex items-center justify-center gap-2 flex-wrap">
           {[

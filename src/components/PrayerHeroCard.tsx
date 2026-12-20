@@ -142,12 +142,12 @@ const PrayerHeroCard = ({ prayerData, athanSettings }: PrayerHeroCardProps) => {
   const locationStr = location?.city || "Loading...";
 
   return (
-    <div 
+    <div data-noor-prayer-hero
       className="relative cursor-pointer group"
       onClick={() => navigate("/prayer-times")}
     >
       {/* Premium Glass Card */}
-      <div className="relative overflow-hidden rounded-2xl border border-white/10 shadow-xl" style={{ transform: 'translateZ(0)', WebkitTransform: 'translateZ(0)' }}>
+      <div data-noor-prayer-card className="relative overflow-hidden rounded-2xl border border-white/10 shadow-xl" style={{ transform: 'translateZ(0)', WebkitTransform: 'translateZ(0)' }}>
         {/* Dynamic Gradient Background - Solid Emerald Green */}
         <div className="absolute inset-0 bg-gradient-to-br from-emerald-600 via-teal-600 to-emerald-700" />
         
@@ -162,14 +162,14 @@ const PrayerHeroCard = ({ prayerData, athanSettings }: PrayerHeroCardProps) => {
         }} />
 
         {/* Content Container */}
-        <div className="relative z-10 p-3 md:p-4">
-          <div className="flex flex-col gap-2">
+        <div data-noor-prayer-card-content className="relative z-10 p-3 md:p-4">
+          <div data-noor-prayer-info className="flex flex-col gap-2">
             
             {/* Left Section - Main Info */}
             <div className="flex-1 space-y-2 relative z-20">
               
               {/* Top Bar - NOOR Branding & Controls */}
-              <div className="flex flex-wrap items-center justify-between gap-2">
+              <div data-noor-prayer-top className="flex flex-wrap items-center justify-between gap-2">
                 {/* NOOR Branding - only show when loaded */}
                 {brandingLoaded && (
                 <div className="flex items-center gap-2">
@@ -285,7 +285,7 @@ const PrayerHeroCard = ({ prayerData, athanSettings }: PrayerHeroCardProps) => {
               </div>
 
               {/* Current Prayer & Next Prayer - Side by Side */}
-              <div className="flex items-center justify-between gap-2">
+              <div data-noor-prayer-current-row className="flex items-center justify-between gap-2">
                 {/* Current Prayer */}
                 <div className="flex-1">
                   <div className="flex items-center gap-1.5 mb-0.5">
@@ -341,7 +341,7 @@ const PrayerHeroCard = ({ prayerData, athanSettings }: PrayerHeroCardProps) => {
           </div>
 
           {/* Bottom Quick Stats */}
-          <div className="mt-2 pt-2 border-t border-white/10">
+          <div data-noor-prayer-stats className="mt-2 pt-2 border-t border-white/10">
             <div className="grid grid-cols-3 sm:grid-cols-6 gap-1 sm:gap-1.5">
               {prayerSchedule.map((prayer) => {
                 const isCurrentPrayer = getCurrentPrayer() === prayer.name;
