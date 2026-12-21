@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Helmet } from "react-helmet-async";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { BookOpen, Search, Sparkles, ChevronRight, Flame, Clock, LayoutGrid, Play, Loader2 } from "lucide-react";
@@ -22,13 +22,12 @@ import {
   STORY_CATEGORIES,
   categoryLabel,
   estimateReadingMinutes,
-  findBundledStory,
+  loadBundledStories,
   plainExcerpt,
   storyMetaDescription,
   useStories,
   type Story,
 } from "@/lib/stories";
-import bundledStoriesData from "@/data/stories.json";
 import ogStoriesDefault from "@/assets/stories/og-stories-default.jpg";
 
 const PAGE_SIZE = 9;
@@ -58,23 +57,37 @@ const StorySkeleton = () => (
 
 export default function StoriesPage() {
   const { stories: dbStories, loading } = useStories();
+  const [bundledStories, setBundledStories] = useState<Story[]>([]);
+
+  useEffect(() => {
+    let active = true;
+    loadBundledStories()
+      .then((stories) => {
+        if (active) setBundledStories(stories);
+      })
+      .catch(() => {
+        // DB-backed stories remain usable when the optional bundled fallback
+        // catalog cannot be loaded.
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
   // Union with bundled-only sitemap stories so the SPA hub matches the
   // prerendered hub (runtime/prerender parity). DB remains the authority
   // for published stories; bundled records only fill gaps.
   const stories = useMemo(() => {
     const seen = new Set(dbStories.map((s) => s.slug));
     const extra: Story[] = [];
-    for (const raw of bundledStoriesData as Array<{ slug?: string }>) {
-      if (raw?.slug && !seen.has(raw.slug)) {
-        const s = findBundledStory(raw.slug);
-        if (s) {
-          seen.add(s.slug);
-          extra.push(s);
-        }
+    for (const story of bundledStories) {
+      if (!seen.has(story.slug)) {
+        seen.add(story.slug);
+        extra.push(story);
       }
     }
     return [...dbStories, ...extra];
-  }, [dbStories]);
+  }, [bundledStories, dbStories]);
   const [params, setParams] = useSearchParams();
   const navigate = useNavigate();
   const q = (params.get("q") || "").trim();

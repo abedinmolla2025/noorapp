@@ -77,8 +77,27 @@ export default function StoryDetailPage() {
   const { stories, loading } = useStories();
   const navigate = useNavigate();
   const [lang, setLang] = useState<"en" | "bn">("bn");
+  const [bundledStory, setBundledStory] = useState<Story | undefined>();
 
-  const story = stories.find((s) => s.slug === slug) ?? (slug ? findBundledStory(slug) : undefined);
+  useEffect(() => {
+    let active = true;
+    setBundledStory(undefined);
+    if (!slug || stories.some((story) => story.slug === slug)) return;
+
+    findBundledStory(slug)
+      .then((story) => {
+        if (active) setBundledStory(story);
+      })
+      .catch(() => {
+        if (active) setBundledStory(undefined);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [slug, stories]);
+
+  const story = stories.find((s) => s.slug === slug) ?? bundledStory;
   const hasAudioSource = Boolean(story?.audio_url?.trim());
 
   useEffect(() => {

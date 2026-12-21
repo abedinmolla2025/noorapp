@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useState } from "react";
-import bundledStoriesData from "@/data/stories.json";
 
 export type StoryNavRef = { title: string; slug: string };
 
@@ -173,10 +172,7 @@ function rowToStory(row: any, index: number): Story {
  * resolution so runtime and prerender agree. Never invents content — it only
  * surfaces the already-bundled record.
  */
-export function findBundledStory(slug: string): Story | undefined {
-  const raw = (bundledStoriesData as unknown as Record<string, unknown>[]).find(
-    (s) => s && s["slug"] === slug,
-  ) as unknown as Partial<Story> & Record<string, unknown> | undefined;
+function mapBundledStory(raw: Partial<Story> & Record<string, unknown>): Story | undefined {
   if (!raw || typeof raw["slug"] !== "string") return undefined;
   return {
     id: typeof raw["id"] === "number" ? raw["id"] : 0,
@@ -207,6 +203,42 @@ export function findBundledStory(slug: string): Story | undefined {
     audio_url: undefined,
     updated_at: (raw["updated_at"] as string) ?? undefined,
   };
+}
+
+let bundledStoriesCache: Story[] | null = null;
+let bundledStoriesPending: Promise<Story[]> | null = null;
+
+/**
+ * Load bundled-only story records on demand. The catalog is needed by the
+ * Stories routes and fallback resolution, but is not required to mount the
+ * Homepage's first-screen content, so keep it out of the initial entry graph.
+ */
+export async function loadBundledStories(): Promise<Story[]> {
+  if (bundledStoriesCache) return bundledStoriesCache;
+  if (bundledStoriesPending) return bundledStoriesPending;
+
+  bundledStoriesPending = import("@/data/stories.json")
+    .then((module) =>
+      (module.default as unknown as Record<string, unknown>[])
+        .map((raw) => mapBundledStory(raw as Partial<Story> & Record<string, unknown>))
+        .filter((story): story is Story => Boolean(story)),
+    )
+    .then((stories) => {
+      bundledStoriesCache = stories;
+      bundledStoriesPending = null;
+      return stories;
+    })
+    .catch((error) => {
+      bundledStoriesPending = null;
+      throw error;
+    });
+
+  return bundledStoriesPending;
+}
+
+export async function findBundledStory(slug: string): Promise<Story | undefined> {
+  const stories = await loadBundledStories();
+  return stories.find((story) => story.slug === slug);
 }
 
 async function loadStoriesFromDb(): Promise<Story[]> {
