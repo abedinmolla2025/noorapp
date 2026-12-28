@@ -24,6 +24,10 @@
 #   - The queue row is the source of truth; duplicate dispatch
 #     is harmless (SKIP LOCKED claim + edge dedupe). See
 #     scripts/phase-b/DISPATCH-DESIGN.md.
+#   - B2 targeted dispatch: scripts/phase-b/dispatch.mjs dispatches
+#     with expected_job_id / expected_kolkata_date. The worker then
+#     MUST claim exactly that job/date or it releases the lease and
+#     fails closed (processes nothing). Empty = legacy any-job claim.
 #   - No Facebook calls. No production scheduler changes.
 #     The existing production GitHub schedules stay untouched.
 
@@ -42,6 +46,16 @@ on:
         required: false
         type: boolean
         default: false
+      expected_job_id:
+        description: 'B2 targeted dispatch: queue job UUID the worker MUST claim (empty = any eligible job)'
+        required: false
+        type: string
+        default: ''
+      expected_kolkata_date:
+        description: 'B2 targeted dispatch: Kolkata date YYYY-MM-DD the claimed job MUST match (empty = unchecked)'
+        required: false
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -78,6 +92,18 @@ jobs:
             echo "PROJECT_REF is not the rehearsal project — aborting."
             exit 1
           fi
+          if [ -n "${{ inputs.expected_job_id }}" ]; then
+            case "${{ inputs.expected_job_id }}" in
+              ????????-????-????-????-????????????) ;;
+              *) echo "expected_job_id must be a UUID."; exit 1 ;;
+            esac
+          fi
+          if [ -n "${{ inputs.expected_kolkata_date }}" ]; then
+            case "${{ inputs.expected_kolkata_date }}" in
+              ????-??-??) ;;
+              *) echo "expected_kolkata_date must be YYYY-MM-DD."; exit 1 ;;
+            esac
+          fi
           echo "Inputs validated; secrets present (values never shown)."
           echo "Target locked to rehearsal project: $PROJECT_REF"
 
@@ -90,6 +116,8 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           WORKER_ID: phase-b-worker-${{ github.run_id }}
           DRY_RUN: ${{ inputs.dry_run }}
+          EXPECTED_JOB_ID: ${{ inputs.expected_job_id }}
+          EXPECTED_KOLKATA_DATE: ${{ inputs.expected_kolkata_date }}
         run: |
           set -euo pipefail
           echo "::add-mask::$SUPABASE_ACCESS_TOKEN"

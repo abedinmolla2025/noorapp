@@ -91,3 +91,37 @@ offline test `test-queue-worker.mjs`).
   design; B6).
 - No production scheduler changes; existing GH schedules untouched.
 - No Facebook calls (edge `facebook_publish` action is never sent).
+
+## B2 implementation status (2026-12-28, commit after `2e82088`)
+
+Implemented in `scripts/phase-b/dispatch.mjs` (dispatcher library +
+CLI, dry-run by default; `--execute` required for a live dispatch):
+
+1. Strict request validation — UUID jobId, real-calendar
+   `YYYY-MM-DD` Kolkata date, `idempotency_key == daily:<date>`.
+   Invalid input fails closed with ZERO network calls.
+2. Rehearsal identity verification via Management API before any
+   SQL; a production ref or any other ref aborts explicitly.
+3. Queue-first eligibility (`evaluateEligibility`): pending/failed
+   with attempts left → eligible; planning/planned/rendering/
+   publishing/published → `duplicate-skip` (no dispatch sent);
+   quarantined/dead_letter/attempts-exhausted → refused.
+4. Authenticated dispatch (job-scoped `GITHUB_TOKEN`); 401/403 →
+   `auth-failed`, never retried.
+5. Uncertain-response handling: timeout/5xx → verify via the
+   workflow run list; never blind-retried. Outcomes:
+   `verified-claimed`, `uncertain-dispatch`, `worker-not-started`,
+   `worker-finished-no-claim`, `claim-not-verified`.
+6. Worker-claim verification by queue readback:
+   `lease_owner == phase-b-worker-<run_id>` and `id == jobId`.
+   HTTP 204 alone is never proof of execution.
+7. Targeted binding: dispatcher sends `expected_job_id` /
+   `expected_kolkata_date`; the worker fails closed (releases lease,
+   processes nothing) on any mismatch.
+8. Secret redaction in dispatcher results/logs and in every worker
+   log line.
+
+Verified by `scripts/phase-b/test-dispatch.mjs` (36 mocked checks,
+no network). Managed-rehearsal live dispatch remains NOT VERIFIED
+pending separate owner approval; pg_net → GitHub stays deferred
+to B6.

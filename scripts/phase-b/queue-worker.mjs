@@ -55,10 +55,20 @@ const {
   REHEARSAL_CRON_SECRET = "",
   WORKER_ID = "phase-b-worker-1",
   DRY_RUN = "false",
+  EXPECTED_JOB_ID = "",
+  EXPECTED_KOLKATA_DATE = "",
 } = process.env;
 
 const dryRun = DRY_RUN === "true";
-const log = (...a) => console.log(...a);
+// Redact secret values from every log line (B2 requirement).
+function redact(text) {
+  let out = String(text ?? "");
+  for (const s of [SUPABASE_ACCESS_TOKEN, REHEARSAL_CRON_SECRET]) {
+    if (s) out = out.split(s).join("[REDACTED]");
+  }
+  return out;
+}
+const log = (...a) => console.log(...a.map((x) => redact(String(x))));
 
 function requireEnv() {
   if (!SUPABASE_ACCESS_TOKEN) throw new Error("SUPABASE_ACCESS_TOKEN is not set.");
@@ -222,11 +232,29 @@ async function main() {
 
   const claimed = await sql(`SELECT * FROM public.claim_daily_job('${esc(WORKER_ID)}', 15, 1);`, "claim one job");
   if (!claimed.length) {
+    if (EXPECTED_JOB_ID) {
+      // B2: a targeted dispatch MUST claim its intended job. No row
+      // means another worker won (duplicate-safe) or the job is not
+      // eligible — reported explicitly, never silently processed.
+      throw new Error(`targeted dispatch: expected job ${EXPECTED_JOB_ID} was not claimed (already leased/done or not eligible)`);
+    }
     log("NO JOB: queue has no eligible job right now. Worker exits cleanly (no-op).");
     return;
   }
   const job = claimed[0];
   log(`CLAIMED: id=${job.id} kolkata_date=${job.kolkata_date} status=${job.status} attempts=${job.attempts}/${job.max_attempts} lease_owner=${job.lease_owner}`);
+
+  // B2 binding: when dispatched for a specific job, the claimed row
+  // MUST be that job and that Kolkata date — otherwise fail closed
+  // (release the lease, process nothing).
+  if (EXPECTED_JOB_ID && String(job.id) !== EXPECTED_JOB_ID) {
+    await updateJob(job.id, { status: "'pending'", lease_owner: "NULL", lease_expires_at: "NULL", attempts: `${Math.max(0, Number(job.attempts) - 1)}` }, "release wrong-job claim (targeted dispatch mismatch)");
+    throw new Error(`targeted dispatch mismatch: claimed ${job.id} but expected ${EXPECTED_JOB_ID}; released lease, nothing processed`);
+  }
+  if (EXPECTED_KOLKATA_DATE && String(job.kolkata_date) !== EXPECTED_KOLKATA_DATE) {
+    await updateJob(job.id, { status: "'pending'", lease_owner: "NULL", lease_expires_at: "NULL", attempts: `${Math.max(0, Number(job.attempts) - 1)}` }, "release wrong-date claim (targeted dispatch mismatch)");
+    throw new Error(`targeted dispatch mismatch: claimed date ${job.kolkata_date} but expected ${EXPECTED_KOLKATA_DATE}; released lease, nothing processed`);
+  }
 
   const today = kolkataToday();
   try {
