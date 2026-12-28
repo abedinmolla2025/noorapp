@@ -32,7 +32,7 @@
 //   attempts exhausted -> status='dead_letter'
 //
 // Dispatch authentication / idempotency (B2 design, implemented in
-// scripts/phase-b/dispatch-plan.mjs + the workflow):
+// scripts/phase-b/dispatch.mjs + the workflow):
 //   - The queue row is the source of truth. A job is executed only
 //     after claim_daily_job returns it under a lease.
 //   - pg_cron/pg_net dispatch carries (job_id, kolkata_date,
@@ -42,8 +42,28 @@
 //   - Duplicate dispatches are harmless: SKIP LOCKED claim means a
 //     second worker gets zero rows for the same job; plan_only
 //     dedupes on the publication side.
+//
+// Retry / lease recovery (B3, scripts/phase-b/retry-policy.mjs):
+//   - Transient -> 'failed' + backoff 60s*2^(n-1) capped 1920s.
+//   - Permanent (auth/identity/paused/gate_hold/validation/
+//     authenticity) -> 'quarantined', never transient-retried.
+//   - attempts >= max_attempts -> 'dead_letter' with history.
+//   - execution_history records every attempt/outcome (bounded).
+//   - Stale-worker protection: the lease is re-verified before
+//     EVERY pipeline step and immediately before dispatching the
+//     poster workflow; every UPDATE is lease-owner-guarded AND
+//     lease-unexpired-guarded. A worker that lost its lease can
+//     transition nothing and dispatch nothing.
+//   - Lease renewal helper extends long-running jobs (guarded).
+//   - Watchdog reclaim (reclaim_expired_daily_jobs) returns
+//     expired-lease jobs to 'pending' under the SAME job identity.
 
 import { execFileSync } from "node:child_process";
+import {
+  decideFailure, appendHistory, buildFailureUpdateSql,
+  buildLeaseCheckSql, buildLeaseRenewSql, buildTransitionSql,
+  RECLAIM_FUNCTION_SQL, WATCHDOG_FUNCTION_SQL,
+} from "./retry-policy.mjs";
 
 const REHEARSAL_REF = "cazdbxxffvdnsdatjsrx";
 const REHEARSAL_URL = `https://${REHEARSAL_REF}.supabase.co`;
@@ -128,42 +148,50 @@ export function classifyError(message) {
   return "transient";
 }
 
-async function updateJob(jobId, sets, label) {
-  const setSql = Object.entries(sets).map(([k, v]) => `${k} = ${v}`).join(", ");
-  return sql(`UPDATE public.daily_content_jobs SET ${setSql}, updated_at = now() WHERE id = '${esc(jobId)}' AND lease_owner = '${esc(WORKER_ID)}' RETURNING id, status, attempts;`, label);
+// B3: verify THIS worker still owns an unexpired lease on the job.
+// Returns the row when valid; throws a lease-lost error otherwise.
+// Called before every pipeline step so a stale worker stops before
+// it can affect content or publication.
+async function assertLeaseHeld(jobId) {
+  const rows = await sql(buildLeaseCheckSql({ jobId, workerId: WORKER_ID }), "verify lease held (stale-worker guard)");
+  if (!rows.length) {
+    throw new Error(`lease lost for job ${jobId}: worker ${WORKER_ID} no longer owns an unexpired lease; aborting before any further step (stale-worker protection)`);
+  }
+  return rows[0];
 }
 
+// B3: extend the lease for long-running work (owner+expiry guarded).
+async function renewLease(jobId, leaseMinutes = 15) {
+  const rows = await sql(buildLeaseRenewSql({ jobId, workerId: WORKER_ID, leaseMinutes }), "renew lease");
+  if (!rows.length) {
+    throw new Error(`lease renewal refused for job ${jobId}: lease lost or expired (stale-worker protection)`);
+  }
+  log(`LEASE RENEWED: job=${jobId} until=${rows[0].lease_expires_at}`);
+  return rows[0];
+}
+
+async function updateJob(jobId, sets, label) {
+  const setSql = Object.entries(sets).map(([k, v]) => `${k} = ${v}`).join(", ");
+  // B3: also require an unexpired lease — an expired-but-not-yet-
+  // reclaimed lease must not allow transitions either.
+  return sql(`UPDATE public.daily_content_jobs SET ${setSql}, updated_at = now() WHERE id = '${esc(jobId)}' AND lease_owner = '${esc(WORKER_ID)}' AND lease_expires_at > now() RETURNING id, status, attempts;`, label);
+}
+
+// B3 failure handling: classify -> quarantine / dead-letter / failed
+// with backoff; appends to execution_history. NOTE: failure updates
+// intentionally do NOT require lease_expires_at > now() — recording
+// a failure for a just-expired (not yet reclaimed) lease is safe and
+// prevents stuck jobs; the lease_owner guard still prevents a stale
+// worker from touching a job that was reclaimed by someone else.
 async function markFailed(job, errMsg) {
-  const kind = classifyError(errMsg);
-  const attempts = Number(job.attempts ?? 1);
-  const maxAttempts = Number(job.max_attempts ?? 6);
-  const snippet = esc(String(errMsg).slice(0, 500));
-  if (kind === "permanent") {
-    await updateJob(job.id, {
-      status: "'quarantined'",
-      lease_owner: "NULL", lease_expires_at: "NULL",
-      last_error: `'${snippet}'`,
-    }, "mark quarantined (permanent failure)");
-    log(`JOB QUARANTINED (permanent, not retried): ${job.id}`);
+  const decision = decideFailure(job, errMsg, new Date().toISOString());
+  const history = appendHistory(job.execution_history, [decision.entry]);
+  const rows = await sql(buildFailureUpdateSql({ jobId: job.id, workerId: WORKER_ID, decision, history }), `record failure -> ${decision.outcome}`);
+  if (!rows.length) {
+    log(`FAILURE RECORD REFUSED for job ${job.id}: lease no longer owned by ${WORKER_ID} (stale worker; job was reclaimed — new owner handles it)`);
     return;
   }
-  if (attempts >= maxAttempts) {
-    await updateJob(job.id, {
-      status: "'dead_letter'",
-      lease_owner: "NULL", lease_expires_at: "NULL",
-      last_error: `'${snippet}'`,
-    }, "mark dead_letter (attempts exhausted)");
-    log(`JOB DEAD-LETTERED (attempts ${attempts}/${maxAttempts}): ${job.id}`);
-    return;
-  }
-  const secs = backoffSeconds(attempts);
-  await updateJob(job.id, {
-    status: "'failed'",
-    lease_owner: "NULL", lease_expires_at: "NULL",
-    next_attempt_at: `now() + interval '${secs} seconds'`,
-    last_error: `'${snippet}'`,
-  }, `mark failed (retry in ${secs}s)`);
-  log(`JOB FAILED (transient, attempt ${attempts}/${maxAttempts}, retry in ${secs}s): ${job.id}`);
+  log(`JOB ${decision.outcome.toUpperCase()}: ${job.id} — ${decision.reason}`);
 }
 
 async function callPlanOnly() {
@@ -211,6 +239,7 @@ async function main() {
     CREATE INDEX IF NOT EXISTS idx_daily_jobs_due ON public.daily_content_jobs (status, next_attempt_at) WHERE status IN ('pending','failed');
     CREATE INDEX IF NOT EXISTS idx_daily_jobs_lease ON public.daily_content_jobs (lease_expires_at) WHERE status IN ('planning','rendering','publishing');
     ALTER TABLE public.daily_content_jobs ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE public.daily_content_jobs ADD COLUMN IF NOT EXISTS execution_history jsonb NOT NULL DEFAULT '[]'::jsonb;
   `, "ensure queue table/indexes/RLS");
   await sql(`
     CREATE OR REPLACE FUNCTION public.claim_daily_job(p_worker text, p_lease_minutes int DEFAULT 15, p_limit int DEFAULT 1)
@@ -229,6 +258,9 @@ async function main() {
       RETURNING j.*;
     END; $$;
   `, "ensure claim_daily_job");
+  // B3: watchdog reclaim + catch-up (idempotent definitions).
+  await sql(RECLAIM_FUNCTION_SQL, "ensure reclaim_expired_daily_jobs");
+  await sql(WATCHDOG_FUNCTION_SQL, "ensure run_daily_watchdog");
 
   const claimed = await sql(`SELECT * FROM public.claim_daily_job('${esc(WORKER_ID)}', 15, 1);`, "claim one job");
   if (!claimed.length) {
@@ -258,6 +290,10 @@ async function main() {
 
   const today = kolkataToday();
   try {
+    // B3 stale-worker guard #1: lease must still be ours before
+    // anything else happens.
+    await assertLeaseHeld(job.id);
+
     if (String(job.kolkata_date) !== today) {
       throw new Error(`job kolkata_date ${job.kolkata_date} != today ${today}; refusing to process a non-today job (edge function acts on today only)`);
     }
@@ -270,6 +306,7 @@ async function main() {
     }
 
     // Step 1 (existing pipeline): plan_only.
+    await assertLeaseHeld(job.id);
     const plan = await callPlanOnly();
     log(`plan_only HTTP ${plan.code}: ${JSON.stringify(plan.body).slice(0, 1500)}`);
     if (plan.code === 401 || plan.code === 403) throw new Error(`plan_only unauthorized (HTTP ${plan.code})`);
@@ -278,11 +315,15 @@ async function main() {
 
     const publicationId = plan.body?.publication_id ?? null;
     if (plan.body?.planned === true || plan.body?.deduped === true) {
-      await updateJob(job.id, {
-        status: "'planned'",
-        ...(publicationId ? { publication_id: `'${esc(publicationId)}'` } : {}),
-        last_error: "NULL",
-      }, "mark planned");
+      // B3 stale-worker guard #2: re-verify lease, then transition
+      // via the expiry-guarded builder (0 rows => lease lost).
+      await assertLeaseHeld(job.id);
+      const plannedHistory = appendHistory(job.execution_history, [{ at: new Date().toISOString(), attempt: Number(job.attempts), event: "planned", publication_id: publicationId }]);
+      const plannedRows = await sql(buildTransitionSql({
+        jobId: job.id, workerId: WORKER_ID, status: "planned", history: plannedHistory,
+        extraSets: `publication_id = ${publicationId ? `'${esc(publicationId)}'` : "publication_id"}, last_error = NULL`,
+      }), "mark planned");
+      if (!plannedRows.length) throw new Error(`lease lost before 'planned' transition for job ${job.id} (stale-worker protection); nothing further will run`);
     } else {
       throw new Error(`unexpected plan_only response: ${JSON.stringify(plan.body).slice(0, 300)}`);
     }
@@ -290,7 +331,13 @@ async function main() {
     // Step 2 (existing pipeline): poster workflow renders, finalizes
     // via set_poster, and calls publish_planned itself. Dispatch it
     // with the existing rehearsal inputs; never render here.
-    await updateJob(job.id, { status: "'rendering'" }, "mark rendering");
+    // B3 stale-worker guard #3 (critical): the lease MUST still be
+    // ours immediately before dispatching publication-affecting
+    // work. A stale worker never reaches this dispatch.
+    await assertLeaseHeld(job.id);
+    await renewLease(job.id, 15);
+    const renderingRows = await updateJob(job.id, { status: "'rendering'" }, "mark rendering");
+    if (!renderingRows.length) throw new Error(`lease lost before poster dispatch for job ${job.id} (stale-worker protection); poster NOT dispatched`);
     gh([
       "api", "--method", "POST",
       "/repos/abedinmolla2025/noorapp/actions/workflows/phase-e-poster-generate-rehearsal.yml/dispatches",
