@@ -1,0 +1,22 @@
+direction: right
+
+gh: "GitHub scheduler (existing): schedule + workflow_dispatch, enqueued_by=github_schedule"
+pg: "Supabase pg_cron (proposed): daily enqueue + watchdog, enqueued_by=pg_cron/watchdog"
+queue: "Durable queue (rehearsal DB): UNIQUE(kolkata_date), UNIQUE(idempotency_key), ON CONFLICT DO NOTHING"
+dispatch: "B2 dispatcher: queue-first eligibility, duplicate-skip, targeted binding, verified-claimed readback"
+worker: "B1-B3 worker: SKIP LOCKED claim (one winner), lease-guarded transitions, backoff/quarantine/dead-letter"
+edge: "Existing edge function (rehearsal): plan_only dedupe, poster pre-check, publish dedupe"
+pub: "Publication (rehearsal only): exactly one record per Kolkata date, readback-verified"
+monitor: "B4 monitor (read-only): missed/stale/expired/quarantine/dead-letter alerts, dedup+cooldown"
+prod: "PRODUCTION untouched: existing GH schedules keep running, no queue path reaches production"
+
+gh -> queue: "enqueue_daily_job (idempotent)"
+pg -> queue: "enqueue_daily_job (idempotent)"
+queue -> dispatch: "eligibility read"
+dispatch -> worker: "targeted dispatch (expected_job_id/date)"
+worker -> edge: "plan_only -> poster workflow -> publish_planned"
+edge -> pub: "planned -> published (deduped)"
+queue -> monitor: "read-only snapshot"
+gh -> queue: "simultaneous fire still one row"
+pg -> queue: "simultaneous fire still one row"
+prod -> queue: "none - isolated by rehearsal ref + identity assert"
