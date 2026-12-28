@@ -1,0 +1,23 @@
+name: TEMP-DIAG-INPUT-CHECK
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: diag
+        required: true
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: print input representations
+        run: |
+          echo "inputs.confirm=[${{ inputs.confirm }}]"
+          echo "github.event.inputs.confirm=[${{ github.event.inputs.confirm }}]"
+          echo "eq-string-true=${{ inputs.confirm == 'true' }}"
+          echo "eq-bool-true=${{ inputs.confirm == true }}"
+          echo "bool-coerce=${{ inputs.confirm == true || inputs.confirm == 'true' }}"
