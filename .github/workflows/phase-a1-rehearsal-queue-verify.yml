@@ -354,7 +354,7 @@ jobs:
               winners = []
               def claim_worker(w):
                   code, res = http("POST", SQL_URL, {"query": f"SELECT id, status, lease_owner, attempts FROM public.claim_daily_job('worker-{w}', 15, 5);"})
-                  if code == 200 and isinstance(res, list):
+                  if code in (200, 201) and isinstance(res, list):
                       for row in res: winners.append((w, row.get("id"), row.get("status")))
               threads = [threading.Thread(target=claim_worker, args=(i,)) for i in range(8)]
               t0 = time.time()
