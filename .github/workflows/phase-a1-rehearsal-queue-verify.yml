@@ -54,7 +54,7 @@ permissions:
 
 jobs:
   phase-a1-verify:
-    if: ${{ inputs.confirm == 'true' }}
+    if: ${{ inputs.confirm == true }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
