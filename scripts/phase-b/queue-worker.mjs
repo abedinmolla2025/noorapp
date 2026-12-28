@@ -1,0 +1,289 @@
+// Phase B (rehearsal only) — queue-consuming worker.
+//
+// Claims ONE eligible job from public.daily_content_jobs on the
+// ISOLATED rehearsal Supabase project (cazdbxxffvdnsdatjsrx) via the
+// Phase A `claim_daily_job` RPC, then drives the EXISTING rehearsal
+// split-flow pipeline (plan_only -> poster workflow -> publish_planned
+// inside the poster workflow) without rewriting any Hadith selection,
+// validation, poster rendering, QC or publishing logic.
+//
+// Safety (fail-closed, by construction):
+//   - REHEARSAL_URL is hardcoded to the rehearsal project. The
+//     production ref appears nowhere in this file.
+//   - Management-API identity assertion runs before any SQL; a
+//     mismatch aborts before touching the database.
+//   - The worker refuses to process a job whose kolkata_date is not
+//     "today" (Asia/Kolkata): the edge function always acts on
+//     today's row, so a backfill date would target the wrong day.
+//   - Publication idempotency is owned by the edge function
+//     (deduped/planned responses); the worker only records queue
+//     state. It never writes daily_content_publications directly.
+//   - No Facebook calls, no production secrets, no production URL.
+//
+// Job lifecycle mapping (queue status <-> pipeline):
+//   claim            -> status='planning' (set by claim_daily_job)
+//   plan_only ok     -> status='planned', publication_id recorded
+//   poster dispatched-> status='rendering'
+//   publish verified -> status='published'
+//   transient fail   -> status='failed', next_attempt_at = now +
+//                       backoff(attempts), last_error recorded
+//   permanent fail   -> status='quarantined' (validation/authenticity
+//                       failures are never retried as transient)
+//   attempts exhausted -> status='dead_letter'
+//
+// Dispatch authentication / idempotency (B2 design, implemented in
+// scripts/phase-b/dispatch-plan.mjs + the workflow):
+//   - The queue row is the source of truth. A job is executed only
+//     after claim_daily_job returns it under a lease.
+//   - pg_cron/pg_net dispatch carries (job_id, kolkata_date,
+//     idempotency_key) and is verified by re-reading the queue row:
+//     a dispatch is accepted only if the row exists, is leased to
+//     the expected worker, and attempts < max_attempts.
+//   - Duplicate dispatches are harmless: SKIP LOCKED claim means a
+//     second worker gets zero rows for the same job; plan_only
+//     dedupes on the publication side.
+
+import { execFileSync } from "node:child_process";
+
+const REHEARSAL_REF = "cazdbxxffvdnsdatjsrx";
+const REHEARSAL_URL = `https://${REHEARSAL_REF}.supabase.co`;
+const SQL_URL = `https://api.supabase.com/v1/projects/${REHEARSAL_REF}/database/query`;
+const FN_URL = `${REHEARSAL_URL}/functions/v1/daily-content`;
+
+const {
+  SUPABASE_ACCESS_TOKEN = "",
+  REHEARSAL_CRON_SECRET = "",
+  WORKER_ID = "phase-b-worker-1",
+  DRY_RUN = "false",
+} = process.env;
+
+const dryRun = DRY_RUN === "true";
+const log = (...a) => console.log(...a);
+
+function requireEnv() {
+  if (!SUPABASE_ACCESS_TOKEN) throw new Error("SUPABASE_ACCESS_TOKEN is not set.");
+  if (!REHEARSAL_CRON_SECRET) throw new Error("REHEARSAL_CRON_SECRET is not set.");
+}
+
+async function httpJson(method, url, token, body) {
+  const res = await fetch(url, {
+    method,
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${token}`,
+    },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const text = await res.text();
+  let parsed;
+  try { parsed = text ? JSON.parse(text) : {}; } catch { parsed = { _raw: text.slice(0, 300) }; }
+  return { code: res.status, body: parsed };
+}
+
+async function sql(query, label) {
+  const { code, body } = await httpJson("POST", SQL_URL, SUPABASE_ACCESS_TOKEN, { query });
+  log(`--- ${label} --- HTTP ${code}`);
+  if (code !== 200 && code !== 201) {
+    throw new Error(`SQL failed (${label}): ${JSON.stringify(body).slice(0, 500)}`);
+  }
+  if (!Array.isArray(body)) throw new Error(`Unexpected SQL response shape (${label}).`);
+  return body;
+}
+
+const esc = (v) => String(v).replace(/'/g, "''");
+
+async function assertIdentity() {
+  const { code, body } = await httpJson("GET", `https://api.supabase.com/v1/projects/${REHEARSAL_REF}`, SUPABASE_ACCESS_TOKEN);
+  if (code !== 200 || body?.ref !== REHEARSAL_REF) {
+    throw new Error(`IDENTITY FAIL: Management API ref=${body?.ref ?? "unknown"} (HTTP ${code}). Aborting before any SQL.`);
+  }
+  log(`IDENTITY OK: ref=${body.ref} name=${body.name ?? ""}`);
+}
+
+function kolkataToday() {
+  return new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
+}
+
+// Exponential backoff with cap; attempts is 1-based after claim.
+export function backoffSeconds(attempts) {
+  const exp = Math.min(2 ** Math.max(0, attempts - 1), 32); // 1,2,4,8,16,32 min steps
+  return exp * 60;
+}
+
+export function classifyError(message) {
+  const m = String(message || "").toLowerCase();
+  // Permanent: content validation / Islamic authenticity / auth — never
+  // retried as transient (owner rule, Phase B §3).
+  if (/(quarantin|authentic|validation|hadith.*invalid|invalid.*hadith|unauthor|401|403|paused|gate_hold)/.test(m)) return "permanent";
+  return "transient";
+}
+
+async function updateJob(jobId, sets, label) {
+  const setSql = Object.entries(sets).map(([k, v]) => `${k} = ${v}`).join(", ");
+  return sql(`UPDATE public.daily_content_jobs SET ${setSql}, updated_at = now() WHERE id = '${esc(jobId)}' AND lease_owner = '${esc(WORKER_ID)}' RETURNING id, status, attempts;`, label);
+}
+
+async function markFailed(job, errMsg) {
+  const kind = classifyError(errMsg);
+  const attempts = Number(job.attempts ?? 1);
+  const maxAttempts = Number(job.max_attempts ?? 6);
+  const snippet = esc(String(errMsg).slice(0, 500));
+  if (kind === "permanent") {
+    await updateJob(job.id, {
+      status: "'quarantined'",
+      lease_owner: "NULL", lease_expires_at: "NULL",
+      last_error: `'${snippet}'`,
+    }, "mark quarantined (permanent failure)");
+    log(`JOB QUARANTINED (permanent, not retried): ${job.id}`);
+    return;
+  }
+  if (attempts >= maxAttempts) {
+    await updateJob(job.id, {
+      status: "'dead_letter'",
+      lease_owner: "NULL", lease_expires_at: "NULL",
+      last_error: `'${snippet}'`,
+    }, "mark dead_letter (attempts exhausted)");
+    log(`JOB DEAD-LETTERED (attempts ${attempts}/${maxAttempts}): ${job.id}`);
+    return;
+  }
+  const secs = backoffSeconds(attempts);
+  await updateJob(job.id, {
+    status: "'failed'",
+    lease_owner: "NULL", lease_expires_at: "NULL",
+    next_attempt_at: `now() + interval '${secs} seconds'`,
+    last_error: `'${snippet}'`,
+  }, `mark failed (retry in ${secs}s)`);
+  log(`JOB FAILED (transient, attempt ${attempts}/${maxAttempts}, retry in ${secs}s): ${job.id}`);
+}
+
+async function callPlanOnly() {
+  const res = await fetch(FN_URL, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${REHEARSAL_CRON_SECRET}` },
+    body: JSON.stringify({ plan_only: true }),
+  });
+  const text = await res.text();
+  let body;
+  try { body = JSON.parse(text); } catch { body = { _raw: text.slice(0, 300) }; }
+  return { code: res.status, body };
+}
+
+function gh(args) {
+  // GITHUB_TOKEN is provided by Actions (permissions: actions: write).
+  // Never log args that could contain secrets — these are fixed strings.
+  return execFileSync("gh", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+}
+
+async function main() {
+  requireEnv();
+  await assertIdentity();
+
+  // Ensure the queue exists (idempotent; rehearsal only). Mirrors the
+  // Phase A rehearsal migration so the worker is self-contained.
+  log("Ensuring rehearsal queue schema (idempotent)...");
+  await sql(`
+    CREATE TABLE IF NOT EXISTS public.daily_content_jobs (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+      kolkata_date date NOT NULL UNIQUE,
+      publication_id uuid,
+      status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','planning','planned','rendering','publishing','published','failed','quarantined','dead_letter')),
+      idempotency_key text NOT NULL UNIQUE,
+      attempts int NOT NULL DEFAULT 0,
+      max_attempts int NOT NULL DEFAULT 6,
+      lease_owner text,
+      lease_expires_at timestamptz,
+      next_attempt_at timestamptz NOT NULL DEFAULT now(),
+      last_error text,
+      enqueued_by text NOT NULL DEFAULT 'pg_cron' CHECK (enqueued_by IN ('pg_cron','watchdog','github_schedule','manual','heal')),
+      created_at timestamptz NOT NULL DEFAULT now(),
+      updated_at timestamptz NOT NULL DEFAULT now()
+    );
+    CREATE INDEX IF NOT EXISTS idx_daily_jobs_due ON public.daily_content_jobs (status, next_attempt_at) WHERE status IN ('pending','failed');
+    CREATE INDEX IF NOT EXISTS idx_daily_jobs_lease ON public.daily_content_jobs (lease_expires_at) WHERE status IN ('planning','rendering','publishing');
+    ALTER TABLE public.daily_content_jobs ENABLE ROW LEVEL SECURITY;
+  `, "ensure queue table/indexes/RLS");
+  await sql(`
+    CREATE OR REPLACE FUNCTION public.claim_daily_job(p_worker text, p_lease_minutes int DEFAULT 15, p_limit int DEFAULT 1)
+    RETURNS SETOF public.daily_content_jobs LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
+    BEGIN
+      RETURN QUERY
+      UPDATE public.daily_content_jobs j
+      SET status = 'planning', lease_owner = p_worker,
+          lease_expires_at = now() + make_interval(mins => p_lease_minutes),
+          attempts = j.attempts + 1, updated_at = now()
+      WHERE j.id IN (
+        SELECT id FROM public.daily_content_jobs
+        WHERE (status = 'pending' OR status = 'failed')
+          AND next_attempt_at <= now() AND attempts < max_attempts
+        ORDER BY kolkata_date FOR UPDATE SKIP LOCKED LIMIT p_limit)
+      RETURNING j.*;
+    END; $$;
+  `, "ensure claim_daily_job");
+
+  const claimed = await sql(`SELECT * FROM public.claim_daily_job('${esc(WORKER_ID)}', 15, 1);`, "claim one job");
+  if (!claimed.length) {
+    log("NO JOB: queue has no eligible job right now. Worker exits cleanly (no-op).");
+    return;
+  }
+  const job = claimed[0];
+  log(`CLAIMED: id=${job.id} kolkata_date=${job.kolkata_date} status=${job.status} attempts=${job.attempts}/${job.max_attempts} lease_owner=${job.lease_owner}`);
+
+  const today = kolkataToday();
+  try {
+    if (String(job.kolkata_date) !== today) {
+      throw new Error(`job kolkata_date ${job.kolkata_date} != today ${today}; refusing to process a non-today job (edge function acts on today only)`);
+    }
+
+    if (dryRun) {
+      log("DRY_RUN: claim + identity verified; pipeline NOT executed, no writes beyond the claim lease.");
+      await updateJob(job.id, { status: "'pending'", lease_owner: "NULL", lease_expires_at: "NULL", attempts: `${Math.max(0, Number(job.attempts) - 1)}` }, "release claim (dry run)");
+      log("DRY RUN complete.");
+      return;
+    }
+
+    // Step 1 (existing pipeline): plan_only.
+    const plan = await callPlanOnly();
+    log(`plan_only HTTP ${plan.code}: ${JSON.stringify(plan.body).slice(0, 1500)}`);
+    if (plan.code === 401 || plan.code === 403) throw new Error(`plan_only unauthorized (HTTP ${plan.code})`);
+    if (plan.code !== 200) throw new Error(`plan_only failed (HTTP ${plan.code}): ${JSON.stringify(plan.body).slice(0, 300)}`);
+    if (plan.body?.reason === "paused") throw new Error("rehearsal paused (settings enabled=false) — permanent hold, owner action required");
+
+    const publicationId = plan.body?.publication_id ?? null;
+    if (plan.body?.planned === true || plan.body?.deduped === true) {
+      await updateJob(job.id, {
+        status: "'planned'",
+        ...(publicationId ? { publication_id: `'${esc(publicationId)}'` } : {}),
+        last_error: "NULL",
+      }, "mark planned");
+    } else {
+      throw new Error(`unexpected plan_only response: ${JSON.stringify(plan.body).slice(0, 300)}`);
+    }
+
+    // Step 2 (existing pipeline): poster workflow renders, finalizes
+    // via set_poster, and calls publish_planned itself. Dispatch it
+    // with the existing rehearsal inputs; never render here.
+    await updateJob(job.id, { status: "'rendering'" }, "mark rendering");
+    gh([
+      "api", "--method", "POST",
+      "/repos/abedinmolla2025/noorapp/actions/workflows/phase-e-poster-generate-rehearsal.yml/dispatches",
+      "-f", "ref=main",
+      "-f", "inputs[confirm]=true",
+      "-f", `inputs[kolkata_date]=${job.kolkata_date}`,
+      "-f", "inputs[formats]=portrait,square",
+      "-f", "inputs[layout]=c",
+      "-f", "inputs[compare]=false",
+    ]);
+    log("Poster workflow dispatched (existing rehearsal workflow; it publishes via publish_planned on success).");
+    log("NOTE: publish verification is owned by the poster workflow + B4 monitoring; this worker records 'rendering' and exits. The queue watchdog/reclaim covers a crashed poster run via lease expiry.");
+  } catch (err) {
+    log(`ERROR processing job ${job.id}: ${err.message}`);
+    try { await markFailed(job, err.message); }
+    catch (e2) { log(`ERROR recording failure state: ${e2.message}`); }
+    process.exitCode = 1;
+  }
+}
+
+main().catch((err) => {
+  console.error(`FATAL: ${err.message}`);
+  process.exit(1);
+});

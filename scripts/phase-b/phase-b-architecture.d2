@@ -1,0 +1,19 @@
+direction: right
+
+scheduler: "Scheduler (rehearsal): pg_cron daily + watchdog, manual dispatch"
+queue: "Durable queue (rehearsal DB): daily_content_jobs, UNIQUE date, SKIP LOCKED claim"
+worker: "Phase B queue worker: phase-b-queue-worker-rehearsal.yml, identity assert, claim, verify date"
+edge: "Existing edge function (rehearsal): daily-content, plan_only action reused"
+poster: "Existing poster workflow (rehearsal): render, QC, set_poster, publish_planned"
+pub: "daily_content_publications (rehearsal): planned to published, edge dedupe"
+monitor: "B4 monitoring (next stage): heartbeat, stale lease, dead-letter alerts"
+prod: "PRODUCTION untouched: existing GitHub schedules keep running"
+
+scheduler -> queue: "enqueue_daily_job (idempotent)"
+queue -> worker: "claim_daily_job"
+worker -> edge: "plan_only"
+worker -> poster: "dispatch existing poster workflow"
+edge -> pub: "planned row"
+poster -> pub: "set_poster + publish"
+queue -> monitor: "state read (B4)"
+prod -> queue: "none - isolated by rehearsal ref + identity assert"

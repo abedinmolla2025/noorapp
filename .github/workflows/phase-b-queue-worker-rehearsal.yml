@@ -1,0 +1,97 @@
+# Phase B (rehearsal only) — queue-consuming worker.
+#
+# Owner-approved 2026-12-28 (Phase B, rehearsal development only).
+# Baseline: Phase A.1 verified PASS at commit
+# 6919d82b1180c8ab3fc43f6d456aa62cae158a5f.
+#
+# ISOLATION (hard constraints, by construction):
+#   - Hardcoded to the REHEARSAL project cazdbxxffvdnsdatjsrx.
+#     The production ref appears nowhere in this file.
+#   - Trigger: workflow_dispatch ONLY, gated by confirm=true.
+#     A push to main never runs this workflow. No schedule.
+#   - Secrets used (names only): SUPABASE_ACCESS_TOKEN,
+#     REHEARSAL_CRON_SECRET. No PROD_* secret is referenced.
+#     GitHub dispatch uses the job-scoped GITHUB_TOKEN
+#     (permissions: actions: write, this workflow only).
+#   - The worker (scripts/phase-b/queue-worker.mjs) re-asserts the
+#     rehearsal project identity via the Management API before
+#     any SQL and aborts on mismatch (fail-closed).
+#   - Pipeline reuse: plan_only (existing edge action) ->
+#     EXISTING rehearsal poster workflow (renders, finalizes via
+#     set_poster, publishes via publish_planned). This workflow
+#     rewrites NO Hadith selection, validation, rendering, QC
+#     or publishing logic.
+#   - The queue row is the source of truth; duplicate dispatch
+#     is harmless (SKIP LOCKED claim + edge dedupe). See
+#     scripts/phase-b/DISPATCH-DESIGN.md.
+#   - No Facebook calls. No production scheduler changes.
+#     The existing production GitHub schedules stay untouched.
+
+name: Phase B Queue Worker (rehearsal)
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: 'Type true to run the Phase B queue worker (rehearsal project ONLY)'
+        required: true
+        type: boolean
+        default: false
+      dry_run:
+        description: 'Claim + identity verification only; do NOT execute the pipeline'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  queue-worker:
+    if: ${{ inputs.confirm == true }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      PROJECT_REF: cazdbxxffvdnsdatjsrx
+      EXPECTED_PROJECT_REF: cazdbxxffvdnsdatjsrx
+    steps:
+      - name: Validate inputs and secrets
+        run: |
+          if [ "${{ inputs.confirm }}" != "true" ]; then
+            echo "confirm must be true; aborting."
+            exit 1
+          fi
+          if [ -z "${{ secrets.SUPABASE_ACCESS_TOKEN }}" ]; then
+            echo "SUPABASE_ACCESS_TOKEN is not set as a repository secret."
+            exit 1
+          fi
+          if [ -z "${{ secrets.REHEARSAL_CRON_SECRET }}" ]; then
+            echo "REHEARSAL_CRON_SECRET is not set as a repository secret."
+            exit 1
+          fi
+          if [ "$PROJECT_REF" != "$EXPECTED_PROJECT_REF" ]; then
+            echo "PROJECT_REF mismatch — aborting (isolation violation)."
+            exit 1
+          fi
+          if [ "$PROJECT_REF" != "cazdbxxffvdnsdatjsrx" ]; then
+            echo "PROJECT_REF is not the rehearsal project — aborting."
+            exit 1
+          fi
+          echo "Inputs validated; secrets present (values never shown)."
+          echo "Target locked to rehearsal project: $PROJECT_REF"
+
+      - uses: actions/checkout@v4
+
+      - name: Run queue worker (rehearsal only)
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+          REHEARSAL_CRON_SECRET: ${{ secrets.REHEARSAL_CRON_SECRET }}
+          GITHUB_TOKEN: ${{ github.token }}
+          WORKER_ID: phase-b-worker-${{ github.run_id }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          echo "::add-mask::$SUPABASE_ACCESS_TOKEN"
+          echo "::add-mask::$REHEARSAL_CRON_SECRET"
+          node scripts/phase-b/queue-worker.mjs
