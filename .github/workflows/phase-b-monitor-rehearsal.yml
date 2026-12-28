@@ -1,0 +1,93 @@
+# Phase B4 (rehearsal only) — queue monitoring & alerting.
+#
+# Owner-approved 2026-12-28 (Phase B4, rehearsal development only).
+# Baseline: B3 commit 2893f0b1269cff65f9f832c8b9901b8c31073eef.
+#
+# ISOLATION (hard constraints, by construction):
+#   - Hardcoded to the REHEARSAL project cazdbxxffvdnsdatjsrx.
+#     The production ref appears nowhere in this file.
+#   - READ-ONLY: the monitor script issues only identity GET +
+#     SELECT snapshot. It never claims, enqueues, publishes,
+#     retries, or mutates any row.
+#   - Trigger: workflow_dispatch ONLY, gated by confirm=true.
+#     No schedule in B4 (a schedule is a B6/cutover decision).
+#   - Alert delivery: dry-run by default. Live delivery requires
+#     ALERT_SINK_URL (+ optional ALERT_SINK_TOKEN) repository
+#     secrets AND the execute_alerts input — rehearsal sink only.
+#     No production notification destination exists in this repo.
+#   - Secrets used (names only): SUPABASE_ACCESS_TOKEN,
+#     ALERT_SINK_URL, ALERT_SINK_TOKEN. No PROD_* secret.
+#   - Fail-loud: if monitoring cannot read state or deliver a
+#     critical alert, the run reports monitor-down (exit 1)
+#     instead of silent success.
+
+name: Phase B Monitor (rehearsal)
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: 'Type true to run the Phase B monitor (rehearsal project ONLY, read-only)'
+        required: true
+        type: boolean
+        default: false
+      execute_alerts:
+        description: 'Deliver alerts to the rehearsal sink secret (default false = dry-run, nothing sent)'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  monitor:
+    if: ${{ inputs.confirm == true }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      PROJECT_REF: cazdbxxffvdnsdatjsrx
+      EXPECTED_PROJECT_REF: cazdbxxffvdnsdatjsrx
+    steps:
+      - name: Validate inputs and secrets
+        run: |
+          if [ "${{ inputs.confirm }}" != "true" ]; then
+            echo "confirm must be true; aborting."
+            exit 1
+          fi
+          if [ -z "${{ secrets.SUPABASE_ACCESS_TOKEN }}" ]; then
+            echo "SUPABASE_ACCESS_TOKEN is not set as a repository secret."
+            exit 1
+          fi
+          if [ "$PROJECT_REF" != "$EXPECTED_PROJECT_REF" ]; then
+            echo "PROJECT_REF mismatch — aborting (isolation violation)."
+            exit 1
+          fi
+          if [ "$PROJECT_REF" != "cazdbxxffvdnsdatjsrx" ]; then
+            echo "PROJECT_REF is not the rehearsal project — aborting."
+            exit 1
+          fi
+          if [ "${{ inputs.execute_alerts }}" = "true" ] && [ -z "${{ secrets.ALERT_SINK_URL }}" ]; then
+            echo "execute_alerts=true requires the ALERT_SINK_URL repository secret (rehearsal sink)."
+            exit 1
+          fi
+          echo "Inputs validated; secrets present (values never shown)."
+          echo "Target locked to rehearsal project: $PROJECT_REF (read-only monitor)"
+
+      - uses: actions/checkout@v4
+
+      - name: Run monitor (rehearsal only, read-only)
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+          ALERT_SINK_URL: ${{ secrets.ALERT_SINK_URL }}
+          ALERT_SINK_TOKEN: ${{ secrets.ALERT_SINK_TOKEN }}
+        run: |
+          set -euo pipefail
+          echo "::add-mask::$SUPABASE_ACCESS_TOKEN"
+          if [ -n "$ALERT_SINK_URL" ]; then echo "::add-mask::$ALERT_SINK_URL"; fi
+          if [ -n "$ALERT_SINK_TOKEN" ]; then echo "::add-mask::$ALERT_SINK_TOKEN"; fi
+          if [ "${{ inputs.execute_alerts }}" = "true" ]; then
+            node scripts/phase-b/monitor.mjs --execute
+          else
+            node scripts/phase-b/monitor.mjs
+          fi

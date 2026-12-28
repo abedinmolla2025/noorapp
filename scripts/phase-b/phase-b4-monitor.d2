@@ -1,0 +1,17 @@
+direction: right
+
+queue: "Durable queue (rehearsal DB): daily_content_jobs, heartbeat via updated_at/created_at, execution_history"
+watchdog: "Watchdog (rehearsal pg_cron): reclaim expired leases + catch-up enqueue every 15 min"
+worker: "Queue worker (B1-B3): identity assert, claim, lease-guarded transitions, backoff/quarantine/dead-letter"
+monitor: "B4 monitor (read-only): identity assert, SELECT snapshot, evaluateHealth, dedup+cooldown"
+alerts: "Alert sink (rehearsal webhook, dry-run default): delivered / auth-failed / timeout / delivery-failed"
+dispatch: "B2 dispatcher: eligibility from queue, duplicate-skip, verified-claimed readback"
+prod: "PRODUCTION untouched: existing GitHub schedules, no monitor, no queue"
+
+watchdog -> queue: "reclaim + enqueue (same job identity)"
+worker -> queue: "claim + lease-guarded updates + history"
+queue -> monitor: "read-only snapshot (SELECT only)"
+monitor -> alerts: "deduped incidents with severity, date, job, action"
+dispatch -> queue: "readback verification (never trusts HTTP 204)"
+monitor -> watchdog: "alerts only - monitor never mutates or retries"
+prod -> queue: "none - isolated by hardcoded rehearsal ref + identity assert"
