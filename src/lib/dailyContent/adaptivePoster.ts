@@ -224,10 +224,21 @@ function splitUnitByWords(unit: string, budgetLines: number, charsPerLine: numbe
     const candidate = current + word;
     if (current !== "" && estimateLines(candidate, charsPerLine) > budgetLines) {
       chunks.push(current);
-      // A word starting a chunk: strip its leading whitespace (it was
-      // the separator); the join stays exact because the space was
-      // already emitted at the end of the previous chunk.
-      current = word.replace(/^\s+/, "");
+      // The boundary falls between tokens: `current` ends with the
+      // previous token (a word or a whitespace run). Start the new
+      // chunk with `word` VERBATIM — never strip its leading
+      // whitespace. Stripping is only exact when the whitespace run
+      // was already emitted at the end of the previous chunk (single
+      // space after a word); with runs of 2+ spaces the splitter
+      // emits "word " + " word" as separate tokens, so stripping
+      // dropped characters and the set-level coverage check failed
+      // ("joined Arabic pages do not equal the source Arabic") on
+      // every production poster day whose Arabic had multi-space
+      // runs inside a page-exceeding sentence (2026-12-22..28).
+      // Keeping the run verbatim preserves the join invariant for
+      // every whitespace shape; a chunk starting with whitespace
+      // renders identically (leading spaces collapse visually).
+      current = word;
     } else {
       current = candidate;
     }

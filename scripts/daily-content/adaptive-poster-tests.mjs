@@ -332,4 +332,25 @@ t("asset set: check fails on a missing checksum and on a poster_url mismatch", (
   assert.ok(mismatched.errors.some((e) => e.includes("poster_url")));
 });
 
+// Regression (production outage 2026-12-22..28): a page-exceeding Arabic
+// sentence with DOUBLE-SPACE word separators took the word-split path,
+// which stripped leading whitespace at chunk boundaries and dropped
+// characters — every production poster render then failed the coverage
+// gate ("joined Arabic pages do not equal the source Arabic") and the
+// row was quarantined. The join invariant must hold for every
+// whitespace shape (single/double spaces, tabs, NBSP).
+t("word-split: joined pages equal the source for multi-space separators", () => {
+  const bengali = Array.from({ length: 35 }, (_, i) => `বাক্য নম্বর ${i} এখানে।`).join(" ");
+  const words = Array.from({ length: 95 }, (_, i) => `كلمة${i}`);
+  for (const sep of [" ", "  ", "\t", " "]) {
+    const arabic = words.join(sep) + "۔ ختام۔";
+    const split = ap.splitAdaptivePages(arabic, bengali, "portrait");
+    assert.equal(split.mode, "multi_page", `sep=${JSON.stringify(sep)}`);
+    assert.equal(split.hadWordSplit, true, `sep=${JSON.stringify(sep)}`);
+    const cov = ap.verifyAdaptiveCoverage(arabic, bengali, split);
+    assert.equal(cov.ok, true, `sep=${JSON.stringify(sep)}: ${cov.errors.join("; ")}`);
+    assert.equal(split.pages.map((p) => p.arabic).join(""), arabic);
+  }
+});
+
 await done();
