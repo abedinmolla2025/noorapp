@@ -350,17 +350,50 @@ jobs:
               # ============ 5. Atomic claim (concurrent) ============
               print("=== 5. Atomic claim ===")
               sql("DELETE FROM public.daily_content_jobs;", "5.0 reset", show_result=False)
-              sql("SELECT id FROM public.enqueue_daily_job('2099-01-02', 'pg_cron');", "5.1 enqueue", show_result=False)
+              r_enq = sql("SELECT id FROM public.enqueue_daily_job('2099-01-02', 'pg_cron');", "5.1 enqueue", show_result=False)
+              enqueue_id = r_enq[0]["id"] if r_enq and isinstance(r_enq[0], dict) else None
+              print(f"5.1 captured eligible job id: {enqueue_id}")
               winners = []
+              worker_evidence = []  # Item 7 instrumentation: per-worker HTTP evidence (harness only, no SQL change)
               def claim_worker(w):
-                  code, res = http("POST", SQL_URL, {"query": f"SELECT id, status, lease_owner, attempts FROM public.claim_daily_job('worker-{w}', 15, 5);"})
+                  w_start = time.time()
+                  try:
+                      code, res = http("POST", SQL_URL, {"query": f"SELECT id, status, lease_owner, attempts FROM public.claim_daily_job('worker-{w}', 15, 5);"})
+                  except Exception as e:
+                      code, res = 0, {"error": f"worker exception: {type(e).__name__}: {e}"}
+                  w_end = time.time()
+                  rows = res if isinstance(res, list) else []
+                  valid = code in (200, 201) and isinstance(res, list) and len(rows) > 0
+                  err = "" if code in (200, 201) else json.dumps(res, ensure_ascii=False)[:300]
+                  worker_evidence.append({"worker": w, "http": code, "rows": len(rows) if isinstance(res, list) else 0,
+                                        "job_ids": [row.get("id") for row in rows if isinstance(row, dict)],
+                                        "valid_claim": valid, "error": err,
+                                        "start_offset_s": round(w_start - t0, 3), "duration_s": round(w_end - w_start, 3)})
                   if code in (200, 201) and isinstance(res, list):
                       for row in res: winners.append((w, row.get("id"), row.get("status")))
               threads = [threading.Thread(target=claim_worker, args=(i,)) for i in range(8)]
               t0 = time.time()
               for t in threads: t.start()
               for t in threads: t.join()
-              check("5 atomic claim: exactly 1 of 8 wins", len(winners) == 1, f"winners={winners} elapsed={time.time()-t0:.2f}s")
+              total_elapsed = time.time() - t0
+              for ev in sorted(worker_evidence, key=lambda x: x["worker"]):
+                  print(f"5.worker-{ev['worker']}: http={ev['http']} rows={ev['rows']} valid_claim={ev['valid_claim']} job_ids={ev['job_ids']} start_offset_s={ev['start_offset_s']} duration_s={ev['duration_s']}" + (f" error={ev['error']}" if ev['error'] else ""))
+              overlap_s = 0.0
+              if worker_evidence:
+                  latest_start = max(ev["start_offset_s"] for ev in worker_evidence)
+                  earliest_end = min(ev["start_offset_s"] + ev["duration_s"] for ev in worker_evidence)
+                  overlap_s = max(0.0, earliest_end - latest_start)
+              print(f"5.concurrency: workers={len(worker_evidence)} total_elapsed_s={total_elapsed:.3f} overlap_window_s={overlap_s:.3f} (overlap>0 proves concurrent execution)")
+              valid_claims = [ev for ev in worker_evidence if ev["valid_claim"]]
+              check("5 atomic claim: exactly 1 of 8 wins", len(winners) == 1, f"winners={winners} elapsed={total_elapsed:.2f}s")
+              check("5b exactly one valid claim returned", len(valid_claims) == 1, f"valid_claim_workers={[ev['worker'] for ev in valid_claims]}")
+              check("5c winner job id == captured enqueue id", bool(valid_claims) and enqueue_id is not None and valid_claims[0]["job_ids"] == [enqueue_id], f"winner_job_ids={valid_claims[0]['job_ids'] if valid_claims else []} enqueue_id={enqueue_id}")
+              check("5d all 8 workers recorded (status/rows/duration)", len(worker_evidence) == 8, f"recorded={len(worker_evidence)}")
+              check("5e concurrency overlap demonstrated", overlap_s > 0, f"overlap_window_s={overlap_s:.3f}")
+              r_read = sql("SELECT id, status, lease_owner, attempts, kolkata_date FROM public.daily_content_jobs WHERE kolkata_date='2099-01-02';", "5.2 immediate DB readback (before lease expiry)")
+              winner_w = valid_claims[0]["worker"] if valid_claims else None
+              readback_ok = bool(r_read) and isinstance(r_read[0], dict) and r_read[0].get("id") == enqueue_id and r_read[0].get("status") == "planning" and r_read[0].get("lease_owner") == f"worker-{winner_w}" and r_read[0].get("attempts") == 1
+              check("5f DB readback: id/status/lease_owner/attempts match winner", bool(readback_ok), f"readback={r_read} expected_lease_owner=worker-{winner_w}")
 
               # ============ 6. Lease expiry + crash recovery ============
               print("=== 6. Lease expiry / crash recovery ===")
