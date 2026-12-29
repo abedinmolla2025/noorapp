@@ -1,11 +1,14 @@
 import { readFileSync } from "node:fs";
 const src = readFileSync(new URL("../../.github/workflows/phase-b-queue-worker-rehearsal.yml", import.meta.url), "utf8");
 const checks = [
-  ["workflow_dispatch only", /^on:\s*\n\s+workflow_dispatch:/m.test(src)],
-  ["no schedule trigger", !/^  schedule:/m.test(src)],
+  ["workflow_dispatch present", /^  workflow_dispatch:/m.test(src)],
+  ["Stage 4 schedule trigger (*/15)", /^  schedule:\s*\n\s+- cron: '\*\/15 \* \* \* \*'$/m.test(src)],
   ["no push trigger", !/^  push:/m.test(src)],
   ["boolean confirm input", /type: boolean/.test(src)],
-  ["job gate inputs.confirm == true", src.includes("inputs.confirm == true")],
+  ["job gate admits schedule or confirm", src.includes("github.event_name == 'schedule' || inputs.confirm == true")],
+  ["schedule ticks pinned dry-run", src.includes("github.event_name == 'schedule' && 'true' || inputs.dry_run")],
+  ["concurrency queue max", /queue: max/.test(src) && !/cancel-in-progress: true/.test(src)],
+  ["watchdog step identity-asserted", src.includes("run_daily_watchdog") && src.includes("IDENTITY FAIL")],
   ["permissions actions: write scoped", /actions: write/.test(src)],
   ["rehearsal ref hardcoded", src.includes("cazdbxxffvdnsdatjsrx")],
   ["secret names only", src.includes("SUPABASE_ACCESS_TOKEN") && src.includes("REHEARSAL_CRON_SECRET")],

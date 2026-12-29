@@ -7,8 +7,11 @@
 # ISOLATION (hard constraints, by construction):
 #   - Hardcoded to the REHEARSAL project cazdbxxffvdnsdatjsrx.
 #     The production ref appears nowhere in this file.
-#   - Trigger: workflow_dispatch ONLY, gated by confirm=true.
-#     A push to main never runs this workflow. No schedule.
+#   - Trigger: workflow_dispatch (gated by confirm=true) OR the
+#     Stage 4 schedule tick (*/15) admitted ONLY by the job-level
+#     event gate below. A push to main never runs this workflow.
+#     Schedule ticks ALWAYS run dry_run=true in this proposal;
+#     live (non-dry-run) scheduled execution is a separate gate.
 #   - Secrets used (names only): SUPABASE_ACCESS_TOKEN,
 #     REHEARSAL_CRON_SECRET. No PROD_* secret is referenced.
 #     GitHub dispatch uses the job-scoped GITHUB_TOKEN
@@ -34,6 +37,8 @@
 name: Phase B Queue Worker (rehearsal)
 
 on:
+  schedule:
+    - cron: '*/15 * * * *'
   workflow_dispatch:
     inputs:
       confirm:
@@ -61,9 +66,14 @@ permissions:
   contents: read
   actions: write
 
+concurrency:
+  group: phase-b-queue-worker-rehearsal
+  cancel-in-progress: false
+  queue: max
+
 jobs:
   queue-worker:
-    if: ${{ inputs.confirm == true }}
+    if: ${{ github.event_name == 'schedule' || inputs.confirm == true }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
@@ -72,7 +82,9 @@ jobs:
     steps:
       - name: Validate inputs and secrets
         run: |
-          if [ "${{ inputs.confirm }}" != "true" ]; then
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            echo "Scheduled tick admitted by job-level event gate (rehearsal only)."
+          elif [ "${{ inputs.confirm }}" != "true" ]; then
             echo "confirm must be true; aborting."
             exit 1
           fi
@@ -109,13 +121,58 @@ jobs:
 
       - uses: actions/checkout@v4
 
+      - name: Run daily watchdog (rehearsal only, identity-asserted)
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+        run: |
+          set -euo pipefail
+          echo "::add-mask::$SUPABASE_ACCESS_TOKEN"
+          PROJECT_JSON=$(curl -sS -H "Authorization: Bearer $SUPABASE_ACCESS_TOKEN" "https://api.supabase.com/v1/projects/$PROJECT_REF")
+          ACTUAL_REF=$(printf '%s' "$PROJECT_JSON" | jq -r '.ref // empty')
+          if [ "$ACTUAL_REF" != "$EXPECTED_PROJECT_REF" ]; then
+            echo "IDENTITY FAIL: Management API ref=${ACTUAL_REF:-unknown} != $EXPECTED_PROJECT_REF. Aborting before any SQL."
+            exit 1
+          fi
+          echo "IDENTITY OK: ref=$ACTUAL_REF"
+          WATCHDOG_BODY_FILE=$(mktemp)
+          if ! HTTP_CODE=$(curl -sS --fail-with-body -o "$WATCHDOG_BODY_FILE" -w '%{http_code}' -X POST -H "Authorization: Bearer $SUPABASE_ACCESS_TOKEN" -H "Content-Type: application/json" \
+            --data-binary '{"query":"SELECT public.run_daily_watchdog() AS watchdog_result;"}' \
+            "https://api.supabase.com/v1/projects/$PROJECT_REF/database/query"); then
+            echo "WATCHDOG FAIL: watchdog SQL request failed (HTTP ${HTTP_CODE:-unknown}). Worker step will NOT run."
+            cat "$WATCHDOG_BODY_FILE" || true
+            rm -f "$WATCHDOG_BODY_FILE"
+            exit 1
+          fi
+          if [ "$HTTP_CODE" != "200" ] && [ "$HTTP_CODE" != "201" ]; then
+            echo "WATCHDOG FAIL: unexpected HTTP $HTTP_CODE. Worker step will NOT run."
+            cat "$WATCHDOG_BODY_FILE"
+            rm -f "$WATCHDOG_BODY_FILE"
+            exit 1
+          fi
+          if ! jq -e . "$WATCHDOG_BODY_FILE" >/dev/null 2>&1; then
+            echo "WATCHDOG FAIL: watchdog response is not valid JSON. Worker step will NOT run."
+            cat "$WATCHDOG_BODY_FILE"
+            rm -f "$WATCHDOG_BODY_FILE"
+            exit 1
+          fi
+          if ! jq -e 'type == "array" and length >= 1 and (.[0] | type == "object") and (.[0] | has("watchdog_result")) and (.[0].watchdog_result | type == "object") and ((.[0].watchdog_result.today_job_id | type) == "string") and ((.[0].watchdog_result.today_job_id // "") | test("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")) and ((.[0].watchdog_result.reclaimed | type) == "number") and (.[0].watchdog_result.reclaimed >= 0) and (.[0].watchdog_result.reclaimed == (.[0].watchdog_result.reclaimed | floor))' "$WATCHDOG_BODY_FILE" >/dev/null 2>&1; then
+            echo "WATCHDOG FAIL: watchdog execution could not be positively confirmed (unexpected or error response shape). Worker step will NOT run."
+            cat "$WATCHDOG_BODY_FILE"
+            rm -f "$WATCHDOG_BODY_FILE"
+            exit 1
+          fi
+          echo "WATCHDOG OK: HTTP $HTTP_CODE"
+          cat "$WATCHDOG_BODY_FILE"
+          echo ""
+          rm -f "$WATCHDOG_BODY_FILE"
+
       - name: Run queue worker (rehearsal only)
         env:
           SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
           REHEARSAL_CRON_SECRET: ${{ secrets.REHEARSAL_CRON_SECRET }}
           GITHUB_TOKEN: ${{ github.token }}
           WORKER_ID: phase-b-worker-${{ github.run_id }}
-          DRY_RUN: ${{ inputs.dry_run }}
+          DRY_RUN: ${{ github.event_name == 'schedule' && 'true' || inputs.dry_run }}
           EXPECTED_JOB_ID: ${{ inputs.expected_job_id }}
           EXPECTED_KOLKATA_DATE: ${{ inputs.expected_kolkata_date }}
         run: |

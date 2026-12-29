@@ -2,11 +2,13 @@ import { readFileSync } from "node:fs";
 const src = readFileSync(new URL("../../.github/workflows/phase-b-monitor-rehearsal.yml", import.meta.url), "utf8");
 const prodRef = ["llicfie", "patzgllmjhzbw"].join("");
 const checks = [
-  ["workflow_dispatch only", /^on:\s*\n\s+workflow_dispatch:/m.test(src)],
-  ["no schedule trigger", !/^  schedule:/m.test(src)],
+  ["workflow_dispatch present", /^  workflow_dispatch:/m.test(src)],
+  ["Stage 4 schedule trigger (hourly :07)", /^  schedule:\s*\n\s+- cron: '7 \* \* \* \*'$/m.test(src)],
   ["no push trigger", !/^  push:/m.test(src)],
   ["boolean confirm input", /type: boolean/.test(src)],
-  ["job gate inputs.confirm == true", src.includes("inputs.confirm == true")],
+  ["job gate admits schedule or confirm", src.includes("github.event_name == 'schedule' || inputs.confirm == true")],
+  ["schedule ticks pinned dry-run alerts", src.includes('EXECUTE_ALERTS=$([ "${{ github.event_name }}" = "schedule" ]')],
+  ["concurrency queue max", /queue: max/.test(src) && !/cancel-in-progress: true/.test(src)],
   ["rehearsal ref hardcoded", src.includes("cazdbxxffvdnsdatjsrx")],
   ["no production ref", !src.includes(prodRef)],
   ["no PROD secret refs", !src.includes("secrets.PROD_")],

@@ -9,8 +9,11 @@
 #   - READ-ONLY: the monitor script issues only identity GET +
 #     SELECT snapshot. It never claims, enqueues, publishes,
 #     retries, or mutates any row.
-#   - Trigger: workflow_dispatch ONLY, gated by confirm=true.
-#     No schedule in B4 (a schedule is a B6/cutover decision).
+#   - Trigger: workflow_dispatch (gated by confirm=true) OR the
+#     Stage 4 schedule tick (hourly, minute 7) admitted ONLY by
+#     the job-level event gate below. Schedule ticks ALWAYS run
+#     with execute_alerts=false in this proposal; live delivery
+#     is a separate gate.
 #   - Alert delivery: dry-run by default. Live delivery requires
 #     ALERT_SINK_URL (+ optional ALERT_SINK_TOKEN) repository
 #     secrets AND the execute_alerts input — rehearsal sink only.
@@ -24,6 +27,8 @@
 name: Phase B Monitor (rehearsal)
 
 on:
+  schedule:
+    - cron: '7 * * * *'
   workflow_dispatch:
     inputs:
       confirm:
@@ -40,9 +45,14 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: phase-b-monitor-rehearsal
+  cancel-in-progress: false
+  queue: max
+
 jobs:
   monitor:
-    if: ${{ inputs.confirm == true }}
+    if: ${{ github.event_name == 'schedule' || inputs.confirm == true }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
@@ -51,7 +61,9 @@ jobs:
     steps:
       - name: Validate inputs and secrets
         run: |
-          if [ "${{ inputs.confirm }}" != "true" ]; then
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            echo "Scheduled tick admitted by job-level event gate (rehearsal only)."
+          elif [ "${{ inputs.confirm }}" != "true" ]; then
             echo "confirm must be true; aborting."
             exit 1
           fi
@@ -67,7 +79,8 @@ jobs:
             echo "PROJECT_REF is not the rehearsal project — aborting."
             exit 1
           fi
-          if [ "${{ inputs.execute_alerts }}" = "true" ] && [ -z "${{ secrets.ALERT_SINK_URL }}" ]; then
+          EXECUTE_ALERTS=$([ "${{ github.event_name }}" = "schedule" ] && echo "false" || echo "${{ inputs.execute_alerts }}")
+          if [ "$EXECUTE_ALERTS" = "true" ] && [ -z "${{ secrets.ALERT_SINK_URL }}" ]; then
             echo "execute_alerts=true requires the ALERT_SINK_URL repository secret (rehearsal sink)."
             exit 1
           fi
@@ -86,7 +99,7 @@ jobs:
           echo "::add-mask::$SUPABASE_ACCESS_TOKEN"
           if [ -n "$ALERT_SINK_URL" ]; then echo "::add-mask::$ALERT_SINK_URL"; fi
           if [ -n "$ALERT_SINK_TOKEN" ]; then echo "::add-mask::$ALERT_SINK_TOKEN"; fi
-          if [ "${{ inputs.execute_alerts }}" = "true" ]; then
+          if [ "$EXECUTE_ALERTS" = "true" ]; then
             node scripts/phase-b/monitor.mjs --execute
           else
             node scripts/phase-b/monitor.mjs
