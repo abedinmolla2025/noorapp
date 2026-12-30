@@ -5,7 +5,7 @@ const checks = [
   ["Stage 4 schedule trigger (*/15)", /^  schedule:\s*\n\s+- cron: '\*\/15 \* \* \* \*'$/m.test(src)],
   ["no push trigger", !/^  push:/m.test(src)],
   ["boolean confirm input", /type: boolean/.test(src)],
-  ["job gate admits schedule or confirm", src.includes("github.event_name == 'schedule' || inputs.confirm == true")],
+  ["schedule gate requires exact repository variable and manual confirm", src.includes("github.event_name == 'schedule' && vars.PHASE_B_REHEARSAL_ENABLED == 'true'") && src.includes("github.event_name == 'workflow_dispatch' && inputs.confirm == true")],
   ["schedule ticks pinned dry-run", src.includes("github.event_name == 'schedule' && 'true' || inputs.dry_run")],
   ["concurrency queue max", /queue: max/.test(src) && !/cancel-in-progress: true/.test(src)],
   ["watchdog step identity-asserted", src.includes("run_daily_watchdog") && src.includes("IDENTITY FAIL")],

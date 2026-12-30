@@ -6,7 +6,7 @@ const checks = [
   ["Stage 4 schedule trigger (hourly :07)", /^  schedule:\s*\n\s+- cron: '7 \* \* \* \*'$/m.test(src)],
   ["no push trigger", !/^  push:/m.test(src)],
   ["boolean confirm input", /type: boolean/.test(src)],
-  ["job gate admits schedule or confirm", src.includes("github.event_name == 'schedule' || inputs.confirm == true")],
+  ["schedule gate requires exact repository variable and manual confirm", src.includes("github.event_name == 'schedule' && vars.PHASE_B_REHEARSAL_ENABLED == 'true'") && src.includes("github.event_name == 'workflow_dispatch' && inputs.confirm == true")],
   ["schedule ticks pinned dry-run alerts", src.includes('EXECUTE_ALERTS=$([ "${{ github.event_name }}" = "schedule" ]')],
   ["concurrency queue max", /queue: max/.test(src) && !/cancel-in-progress: true/.test(src)],
   ["rehearsal ref hardcoded", src.includes("cazdbxxffvdnsdatjsrx")],

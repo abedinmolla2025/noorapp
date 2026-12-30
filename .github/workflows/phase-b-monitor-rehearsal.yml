@@ -52,7 +52,7 @@ concurrency:
 
 jobs:
   monitor:
-    if: ${{ github.event_name == 'schedule' || inputs.confirm == true }}
+    if: ${{ (github.event_name == 'schedule' && vars.PHASE_B_REHEARSAL_ENABLED == 'true') || (github.event_name == 'workflow_dispatch' && inputs.confirm == true) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
