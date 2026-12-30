@@ -58,6 +58,7 @@ jobs:
     env:
       PROJECT_REF: cazdbxxffvdnsdatjsrx
       EXPECTED_PROJECT_REF: cazdbxxffvdnsdatjsrx
+      EXECUTE_ALERTS: ${{ github.event_name == 'schedule' && 'false' || inputs.execute_alerts }}
     steps:
       - name: Validate inputs and secrets
         run: |
