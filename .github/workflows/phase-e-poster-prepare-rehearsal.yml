@@ -1,0 +1,253 @@
+name: Daily Content Poster Prepare (rehearsal)
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: "Type true to prepare the rehearsal poster"
+        required: true
+        type: boolean
+        default: false
+      kolkata_date:
+        description: "Kolkata date (YYYY-MM-DD); empty means today"
+        required: false
+        type: string
+        default: ""
+      formats:
+        description: "Comma-separated poster formats"
+        required: false
+        type: string
+        default: "portrait,square"
+      layout:
+        description: "Poster layout"
+        required: false
+        type: choice
+        options: [a, b, c]
+        default: c
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rehearsal-poster-prepare-${{ inputs.kolkata_date || 'today' }}
+  cancel-in-progress: false
+
+env:
+  REHEARSAL_URL: https://cazdbxxffvdnsdatjsrx.supabase.co
+  EXPECTED_REF: refs/heads/rehearsal/daily-content-worker
+  EXPECTED_WORKFLOW: phase-e-poster-prepare-rehearsal.yml
+
+jobs:
+  prepare-poster:
+    if: github.ref == 'refs/heads/rehearsal/daily-content-worker'
+    runs-on: ubuntu-latest
+    env:
+      REHEARSAL_ANON_KEY: ${{ secrets.REHEARSAL_ANON_KEY }}
+      REHEARSAL_ADMIN_EMAIL: ${{ secrets.REHEARSAL_ADMIN_EMAIL }}
+      REHEARSAL_ADMIN_PASSWORD: ${{ secrets.REHEARSAL_ADMIN_PASSWORD }}
+      REHEARSAL_CRON_SECRET: ${{ secrets.REHEARSAL_CRON_SECRET }}
+    steps:
+      - name: Validate rehearsal target and credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${GITHUB_REF}" = "${EXPECTED_REF}"
+          test "${REHEARSAL_URL}" = "https://cazdbxxffvdnsdatjsrx.supabase.co"
+          test "${EXPECTED_WORKFLOW}" = "phase-e-poster-prepare-rehearsal.yml"
+          test "${{ inputs.confirm }}" = "true"
+          for name in REHEARSAL_ANON_KEY REHEARSAL_ADMIN_EMAIL REHEARSAL_ADMIN_PASSWORD REHEARSAL_CRON_SECRET; do
+            test -n "${!name}" || { echo "Missing rehearsal secret: ${name}"; exit 1; }
+          done
+          echo "Rehearsal target and required bindings validated."
+
+      - name: Checkout rehearsal branch
+        uses: actions/checkout@v4
+        with:
+          ref: rehearsal/daily-content-worker
+
+      - name: Setup Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Install Chromium
+        run: npx playwright install --with-deps chromium
+
+      - name: Resolve planned rehearsal publication
+        id: publication
+        shell: bash
+        env:
+          REQUEST_DATE: ${{ inputs.kolkata_date }}
+        run: |
+          set -euo pipefail
+          DATE="${REQUEST_DATE}"
+          if [ -z "$DATE" ]; then DATE=$(TZ=Asia/Kolkata date +%F); fi
+          case "$DATE" in ????-??-??) ;; *) echo "Invalid Kolkata date"; exit 1 ;; esac
+          echo "kolkata_date=$DATE" >> "$GITHUB_OUTPUT"
+          echo "::add-mask::$REHEARSAL_ANON_KEY"
+          echo "::add-mask::$REHEARSAL_ADMIN_PASSWORD"
+          echo "::add-mask::$REHEARSAL_CRON_SECRET"
+          TOKEN_RESP=$(curl -fsS --max-time 30 -X POST "$REHEARSAL_URL/auth/v1/token?grant_type=password" \
+            -H "apikey: $REHEARSAL_ANON_KEY" -H "Content-Type: application/json" \
+            -d "{\"email\":\"$REHEARSAL_ADMIN_EMAIL\",\"password\":\"$REHEARSAL_ADMIN_PASSWORD\"}")
+          ADMIN_TOKEN=$(printf '%s' "$TOKEN_RESP" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("access_token") or "")')
+          test -n "$ADMIN_TOKEN" || { echo "Rehearsal admin authentication failed."; exit 1; }
+          echo "::add-mask::$ADMIN_TOKEN"
+          ROW=$(curl -fsS --max-time 30 \
+            "$REHEARSAL_URL/rest/v1/daily_content_publications?kolkata_date=eq.$DATE&select=kolkata_date,status,poster_qc_status,poster_error,hadith_ref,hadith_source_line,cards,push" \
+            -H "apikey: $REHEARSAL_ANON_KEY" -H "Authorization: Bearer $ADMIN_TOKEN")
+          printf '%s' "$ROW" > publication-row.json
+          python3 - "$DATE" <<'PY'
+          import json, sys
+          date = sys.argv[1]
+          rows = json.load(open("publication-row.json"))
+          if not rows:
+              raise SystemExit(f"No rehearsal publication row for {date}")
+          row = rows[0]
+          if row.get("status") != "planned":
+              raise SystemExit(f"Expected planned rehearsal row, got {row.get('status')}")
+          if row.get("poster_qc_status") == "passed":
+              raise SystemExit("Poster already QC-passed; preparation is idempotently stopped")
+          plan = {
+              "kolkata_date": date,
+              "hadith_ref": row.get("hadith_ref"),
+              "hadith_source_line": row.get("hadith_source_line"),
+              "cards": row.get("cards") or [],
+              "push": row.get("push"),
+          }
+          with open("poster-plan.json", "w") as handle:
+              json.dump(plan, handle)
+          PY
+
+      - name: Build rehearsal render bundle
+        env:
+          VITE_ENABLE_DEMO_ROUTES: "true"
+          VITE_SUPABASE_URL: ${{ env.REHEARSAL_URL }}
+          VITE_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.REHEARSAL_ANON_KEY }}
+        run: |
+          set -euo pipefail
+          npm run build
+          cp poster-plan.json dist/poster-plan.json
+          test -f dist/app.html
+
+      - name: Render and QC posters
+        env:
+          DATE: ${{ steps.publication.outputs.kolkata_date }}
+          FORMATS: ${{ inputs.formats }}
+          LAYOUT: ${{ inputs.layout }}
+        run: |
+          set -euo pipefail
+          node scripts/daily-content/poster/serve-dist.mjs 4173 >/tmp/rehearsal-poster-server.log 2>&1 &
+          SERVER_PID=$!
+          trap 'kill "$SERVER_PID" 2>/dev/null || true' EXIT
+          for attempt in $(seq 1 30); do
+            curl -fsS -o /dev/null http://127.0.0.1:4173/demo/daily-content/poster-render && break
+            sleep 1
+          done
+          mkdir -p poster-out
+          for FORMAT in $(printf '%s' "$FORMATS" | tr ',' ' '); do
+            case "$FORMAT" in portrait|square|wide|story) ;; *) echo "Invalid format: $FORMAT"; exit 1 ;; esac
+            node scripts/daily-content/poster/render-poster.mjs \
+              --url "http://127.0.0.1:4173/demo/daily-content/poster-render?date=$DATE&format=$FORMAT&layout=$LAYOUT&plan=1" \
+              --out "poster-out/$FORMAT.png" >"poster-out/render-$FORMAT.json"
+            python3 - "$FORMAT" <<'PY'
+          import json, sys
+          d = json.load(open(f"poster-out/render-{sys.argv[1]}.json"))
+          assert d.get("ok") is True, d
+          assert d.get("qc") is not False, d
+          assert d.get("verbatimOk") is not False, d
+          print("QC PASS", sys.argv[1], d.get("width"), d.get("height"), d.get("bytes"))
+          PY
+          done
+
+      - name: Upload deterministic rehearsal assets
+        env:
+          DATE: ${{ steps.publication.outputs.kolkata_date }}
+          FORMATS: ${{ inputs.formats }}
+        run: |
+          set -euo pipefail
+          mkdir -p poster-out
+          for FORMAT in $(printf '%s' "$FORMATS" | tr ',' ' '); do
+            node scripts/daily-content/poster/upload-poster.mjs \
+              --file "poster-out/$FORMAT.png" \
+              --object-path "$DATE/$FORMAT.png" \
+              --supabase-url "$REHEARSAL_URL" \
+              --anon-key "$REHEARSAL_ANON_KEY" \
+              --admin-email "$REHEARSAL_ADMIN_EMAIL" \
+              --admin-password "$REHEARSAL_ADMIN_PASSWORD" \
+              >"poster-out/upload-$FORMAT.json"
+          done
+
+      - name: Finalize rehearsal poster with set_poster
+        env:
+          DATE: ${{ steps.publication.outputs.kolkata_date }}
+          FORMATS: ${{ inputs.formats }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os
+          date = os.environ["DATE"]
+          formats = [x.strip() for x in os.environ["FORMATS"].split(",") if x.strip()]
+          urls, checksums = {}, {}
+          scene = None
+          for fmt in formats:
+              render = json.load(open(f"poster-out/render-{fmt}.json"))
+              upload = json.load(open(f"poster-out/upload-{fmt}.json"))
+              assert render.get("ok") is True, render
+              assert upload.get("ok") is True, upload
+              if scene is None:
+                  scene = render.get("backgroundId")
+              assert render.get("backgroundId") == scene, "background mismatch"
+              urls[fmt] = upload["publicUrl"]
+              checksums[fmt] = upload["checksum"]
+          assert "portrait" in urls, "portrait is required"
+          body = {
+              "action": "set_poster",
+              "kolkata_date": date,
+              "poster_qc_status": "passed",
+              "poster_asset_id": f"poster:{date}",
+              "poster_storage_path": f"daily-content-posters/{date}/portrait.png",
+              "poster_url": urls["portrait"],
+              "poster_urls": urls,
+              "poster_checksum": checksums["portrait"],
+              "poster_checksums": checksums,
+              "poster_scene_id": scene,
+          }
+          json.dump(body, open("poster-out/set-poster-body.json", "w"))
+          PY
+          RESPONSE=$(curl -fsS --max-time 60 -w '\n%{http_code}' -X POST "$REHEARSAL_URL/functions/v1/daily-content" \
+            -H 'Content-Type: application/json' \
+            -H "Authorization: Bearer $REHEARSAL_CRON_SECRET" \
+            -d @poster-out/set-poster-body.json)
+          CODE="${RESPONSE##*$'\n'}"
+          BODY="${RESPONSE%$'\n'*}"
+          test "$CODE" = "200" || { echo "set_poster failed with HTTP $CODE"; exit 1; }
+          printf '%s' "$BODY" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d.get("ok") is True, d; print("set_poster PASS")'
+
+      - name: Verify rehearsal poster state and stop
+        env:
+          DATE: ${{ steps.publication.outputs.kolkata_date }}
+        run: |
+          set -euo pipefail
+          TOKEN_RESP=$(curl -fsS --max-time 30 -X POST "$REHEARSAL_URL/auth/v1/token?grant_type=password" \
+            -H "apikey: $REHEARSAL_ANON_KEY" -H "Content-Type: application/json" \
+            -d "{\"email\":\"$REHEARSAL_ADMIN_EMAIL\",\"password\":\"$REHEARSAL_ADMIN_PASSWORD\"}")
+          ADMIN_TOKEN=$(printf '%s' "$TOKEN_RESP" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("access_token") or "")')
+          test -n "$ADMIN_TOKEN"
+          echo "::add-mask::$ADMIN_TOKEN"
+          curl -fsS --max-time 30 \
+            "$REHEARSAL_URL/rest/v1/daily_content_publications?kolkata_date=eq.$DATE&select=kolkata_date,status,poster_qc_status,poster_url,poster_asset_id,poster_checksum" \
+            -H "apikey: $REHEARSAL_ANON_KEY" -H "Authorization: Bearer $ADMIN_TOKEN" \
+            | python3 -c 'import json,sys; rows=json.load(sys.stdin); assert rows, "row missing"; r=rows[0]; assert r.get("status") == "planned", r; assert r.get("poster_qc_status") == "passed", r; assert r.get("poster_url"), r; assert r.get("poster_checksum"), r; print("REHEARSAL POSTER PREPARATION PASS — row remains planned; no downstream publication step exists")'
+
+      - name: Upload rehearsal artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rehearsal-poster-${{ steps.publication.outputs.kolkata_date || 'unknown' }}
+          path: poster-out/
+          retention-days: 7

@@ -1,0 +1,22 @@
+name = "noorapp-daily-content-worker"
+main = "src/index.mjs"
+compatibility_date = "2026-12-01"
+
+[triggers]
+crons = ["0 14 * * *", "*/15 * * * *"]
+
+# Base config intentionally has no target or secret values.
+# Deploy only with an explicitly selected environment.
+
+[env.rehearsal]
+name = "noorapp-daily-content-worker-rehearsal"
+vars = { WORKER_ENV = "rehearsal", SUPABASE_URL = "https://cazdbxxffvdnsdatjsrx.supabase.co", GITHUB_OWNER = "abedinmolla2025", GITHUB_REPO = "noorapp", GITHUB_REF = "rehearsal/daily-content-worker", POSTER_WORKFLOW = "phase-e-poster-prepare-rehearsal.yml", ALLOWED_POSTER_WORKFLOWS = "[\"phase-e-poster-prepare-rehearsal.yml\"]" }
+
+# Secrets are intentionally absent. Provision only in a separately approved
+# rehearsal binding step, using rehearsal-only values:
+# DAILY_CONTENT_CRON_SECRET
+# GITHUB_ACTIONS_DISPATCH_TOKEN
+
+# Production deployment requires a separately approved environment and must
+# inject all target vars/secrets externally. No Production values are stored
+# in this repository or in the rehearsal configuration.
