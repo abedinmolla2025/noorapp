@@ -1,0 +1,37 @@
+name: Daily Content Poster Prepare (rehearsal stub)
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: "Type true to prepare the rehearsal poster"
+        required: true
+        type: boolean
+        default: false
+      kolkata_date:
+        description: "Kolkata date (YYYY-MM-DD); empty means today"
+        required: false
+        type: string
+        default: ""
+      formats:
+        description: "Comma-separated poster formats"
+        required: false
+        type: string
+        default: "portrait,square"
+      layout:
+        description: "Poster layout"
+        required: false
+        type: choice
+        options: [a, b, c]
+        default: c
+
+permissions: {}
+
+jobs:
+  stub:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Main-branch safety stub
+        run: |
+          echo "This workflow is a main-branch safety stub only."
+          exit 1
