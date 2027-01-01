@@ -37,6 +37,16 @@ Missing, malformed or inconsistent bindings fail closed before any outbound requ
 
 The Production environment must be configured separately and approved separately. Production values are intentionally not stored in this repository.
 
+## Deployment boundary
+
+Any deployment from this directory must select the explicitly approved environment; for the current local rehearsal preparation the only permitted command shape is:
+
+```bash
+npx wrangler deploy --env rehearsal
+```
+
+Do not run an unqualified `wrangler deploy`, and do not deploy the base configuration. The `rehearsal` environment has `crons = []`, so this preparation does not activate a Cron schedule.
+
 ## Safety behavior
 
 - Strict runtime validation of all target and secret bindings.

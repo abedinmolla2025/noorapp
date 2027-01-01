@@ -12,6 +12,9 @@ crons = ["0 14 * * *", "*/15 * * * *"]
 name = "noorapp-daily-content-worker-rehearsal"
 vars = { WORKER_ENV = "rehearsal", SUPABASE_URL = "https://cazdbxxffvdnsdatjsrx.supabase.co", GITHUB_OWNER = "abedinmolla2025", GITHUB_REPO = "noorapp", GITHUB_REF = "rehearsal/daily-content-worker", POSTER_WORKFLOW = "phase-e-poster-prepare-rehearsal.yml", ALLOWED_POSTER_WORKFLOWS = "[\"phase-e-poster-prepare-rehearsal.yml\"]" }
 
+[env.rehearsal.triggers]
+crons = []
+
 # Secrets are intentionally absent. Provision only in a separately approved
 # rehearsal binding step, using rehearsal-only values:
 # DAILY_CONTENT_CRON_SECRET
